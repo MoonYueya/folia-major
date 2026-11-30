@@ -72,6 +72,10 @@ export const shouldAbortTransitionOnPause = (state: PlayerState, pauseFadePendin
  */
 const describeNoTransition = (reason: TransitionTargetReason): string => {
     switch (reason) {
+        case 'ok':
+            return 'a transition has a track to go into';
+        case 'queue-end':
+            return 'nothing queued after this track';
         case 'shuffle-order-unknown':
             return 'shuffle is on but this round has no order to read, so there is nothing to blend into yet';
         case 'shuffle-current-not-in-order':

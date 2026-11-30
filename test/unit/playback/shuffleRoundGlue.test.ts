@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { PlayerState, type UnifiedSong } from '@/types';
+import type * as PlaybackStoreModuleTypes from '@/stores/usePlaybackStore';
 
 // test/unit/playback/shuffleRoundGlue.test.ts — 切歌的 handler 真的把这一轮随机写回 store。
 // 随机排列住在 usePlaybackStore 里，automix、预取、HiFi 无缝和浮动播放条的邻居读的都是那一份，
@@ -28,7 +29,7 @@ vi.mock('react-i18next', () => ({
     useTranslation: () => ({ t: (key: string) => key }),
 }));
 vi.mock('@/stores/usePlaybackStore', async importOriginal => {
-    const actual = await importOriginal<typeof import('@/stores/usePlaybackStore')>();
+    const actual = await importOriginal<typeof PlaybackStoreModuleTypes>();
     return { ...actual, usePlaybackStore: Object.assign(
         (selector: (state: unknown) => unknown) => selector(actual.usePlaybackStore.getState()), actual.usePlaybackStore) };
 });
@@ -46,7 +47,7 @@ vi.mock('@/services/hostExtensionHooks', () => ({ hasBeforePlayHook: () => false
 vi.mock('@/services/onlineMusic/omni', () => ({
     omni: {
         canPlaySong: () => true, canPlayExternally: () => false, getProviderLabel: (id: string) => id, getSongReplacement: vi.fn(async () => null),
-        hasSetup: vi.fn((_id: string) => false),
+        hasSetup: vi.fn(() => false),
     },
 }));
 vi.mock('@/services/onlineMusic/songAvailability', () => ({ askPlayedSong: () => null, isSongUnavailable: vi.fn(() => false) }));
@@ -96,7 +97,7 @@ afterEach(() => {
     vi.restoreAllMocks();
 });
 
-function controller() {
+function useTestController() {
     hookRefs.index = 0;
     hookStates.index = 0;
     const pause = vi.fn();
@@ -114,7 +115,7 @@ function controller() {
 
 describe('随机切歌把这一轮写回 store', () => {
     it('下一首之后 store 里有一份完整的排列和本轮历史', async () => {
-        const queue = controller();
+        const queue = useTestController();
         await queue.handleNextTrack();
         const state = usePlaybackStore.getState();
         // 排列是整份队列的一个排列，并且签名记下了它是对着哪一份队列洗的

@@ -313,7 +313,7 @@ export type AudioSettingsState = {
      * Sets the repeat mode and toasts it like the repeat button; the mode already in effect is a no-op.
      * 私人 FM 里什么都不写，只给一句说明：那里的播放一律按不循环算，这个偏好改了不起作用。
      */
-    handleSetLoopMode: (mode: StageLoopMode, isFmMode?: boolean) => void;
+    handleSetLoopMode: (mode: StageLoopMode) => void;
     handleToggleLoopMode: (isFmMode?: boolean) => void;
 };
 
@@ -529,7 +529,7 @@ export const useAudioSettingsStore = create<AudioSettingsState>((set, get) => ({
     handleToggleMute: () => {
         get().handleSetMuted(!get().isMuted);
     },
-    handleSetLoopMode: (mode, isFmMode = false) => {
+    handleSetLoopMode: (mode) => {
         // 私人 FM 的队列既不绕回队首也不跳到队尾（到头是去拉新曲目），列表循环与随机在那里没有可绕回的地方，
         // 播放时一律按不循环算（queueLoopMode）。偏好本身照常写入：单曲循环在 FM 里和别处一样生效（#1225），
         // 显示与轮转由 utils/loopMode 的 shownLoopMode / nextLoopMode 按 isFmMode 收窄，退出 FM 后原样回来。
@@ -560,7 +560,7 @@ export const useAudioSettingsStore = create<AudioSettingsState>((set, get) => ({
     // 所以它排在列表循环和单曲循环之间，而不是按钮上的一个一次性动作。私人 FM 里跳过列表循环与随机
     // （nextLoopMode 按 isFmMode 收窄），但存下来的偏好照常写，退出 FM 后原样回来。
     handleToggleLoopMode: (isFmMode = false) => {
-        get().handleSetLoopMode(nextLoopMode(get().loopMode, isFmMode), isFmMode);
+        get().handleSetLoopMode(nextLoopMode(get().loopMode, isFmMode));
     },
 }));
 
