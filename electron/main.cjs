@@ -28,6 +28,7 @@ const {
   decideDisplayMediaRoute,
 } = require('./displayMediaRoute.cjs');
 const { SETTING_KEY: RESTART_CONSENT_SETTING_KEY, read: readExternalPlayerRestartConsent, registerRestartConsentIpc } = require('./restartConsent.cjs');
+const { carryClosePlayerOnQuitSetting } = require('./closePlayerOnQuitSetting.cjs');
 const {
   GPU_PREFERENCE_SETTING_KEY,
   applyGpuPreference,
@@ -297,6 +298,9 @@ const communityModsMigrated = migrateCommunityModsSetting(store);
 if (communityModsMigrated !== null) {
   console.info(`[Mods] community mods switch recorded for this profile: ${communityModsMigrated ? 'on (the mod system was on)' : 'off'}`);
 }
+// The quit switch this fork published under a lower-case key (closePlayerOnQuitSetting.cjs): carried to the
+// upper-case key every other switch in this store uses, before the quit or a source mod reads it.
+carryClosePlayerOnQuitSetting(store, console.info);
 // Before ready: the GPU process reads its switches when it starts.
 const gpuPreferenceApplied = applyGpuPreference({ app, store });
 const readActiveGpu = createActiveGpuReader(app);

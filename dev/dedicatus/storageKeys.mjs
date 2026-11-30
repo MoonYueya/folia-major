@@ -14,6 +14,9 @@ export const STORAGE_KEYS = [
     'main:BODIAN_SESSION_V2',
     'main:CACHE_DIRECTORY',
     'main:CLOSE_EXTERNAL_PLAYER_ON_QUIT',
+    // 同上那条的旧名字：fork 早先版本把「退出时关闭外部播放器」存在小写键上，发布过，不能改名，
+    // 由 electron/closePlayerOnQuitSetting.cjs 在启动时搬到 CLOSE_EXTERNAL_PLAYER_ON_QUIT。
+    'main:close_external_player_on_quit',
     'main:CLOSE_TO_TRAY',
     'main:DISCORD_RICH_PRESENCE_ENABLED',
     'main:ENABLE_AUTO_UPDATE',
