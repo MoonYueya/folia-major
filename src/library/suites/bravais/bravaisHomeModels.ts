@@ -10,7 +10,14 @@ import type { LucideIcon } from 'lucide-react';
 // 都是已翻译的文案与身份稳定的回调，stage 只读、只调。
 
 /** 缝里的二级切换：本地四行（文件夹 / 专辑 / 歌手 / 歌单）、Navidrome 的 section。切换 = 整面翻牌，不换层。 */
-export type BravaisHomeSection = { key: string; label: string; active: boolean };
+export type BravaisHomeSection = {
+    key: string;
+    label: string;
+    active: boolean;
+    /** 这一项此刻不能选（在线组里当前音源没有的那一页）；`title` 说原因。 */
+    disabled?: boolean;
+    title?: string;
+};
 
 /**
  * 直达入口那一列里的动作入口（平台声明的「偏好设置」这类）：样子与直达入口一样、一起量、放不下时一起挪进「⋯」，
@@ -44,6 +51,7 @@ export type BravaisHomeShortcut = {
 /**
  * 首页窄缝的工具（文案是标题与读屏名）。fb3：底部工具格固定四格——搜索、设置、播放队列、「⋯」；其余（本页签的目录、
  * 管理隐藏、Navidrome 刷新，app 级的回到播放页、舞台播放器）都在「⋯」菜单里（BravaisSeamHomeTools 的 splitHomeTools）。
+ * 方案 C 起本页签的目录、刷新按优先级在工具格上面的本页一组里直接成格，放不下的才进「⋯」。
  */
 export type BravaisHomeToolId =
     | 'search'
@@ -106,6 +114,8 @@ export type BravaisHomeSearch = {
  * 入口打开共用的登录窗口：换平台、登录、退出都在窗口里。
  */
 export type BravaisHomeAccount = {
+    /** 正在确认平台的登录状态。 */
+    checking?: boolean;
     providerId: string;
     providerLabel: string;
     /** B10：当前平台的账户状态（昵称 / 未登录 / 无需登录）。fb8 起只进入口的可访问名与 title，不直接显示。 */
@@ -141,9 +151,11 @@ export type BravaisHomeSeam = {
     /** 排在直达入口后面的动作入口（见 BravaisHomeEntry）。 */
     entries?: readonly BravaisHomeEntry[];
     tools: readonly BravaisHomeTool[];
-    /** 本地「⋯」：导入文件夹、刷新、导入歌单文件。 */
+    /** 本地动作：导入文件夹、刷新、导入歌单文件（方案 C：带图标与优先级，工具格的本页一组放得下就直接成格，其余进「⋯」）。 */
     menu?: readonly BravaisSeamMenuItem[];
     menuLabel: string;
+    /** 工具格里本页一组的读屏名（「本页工具」）。 */
+    pageToolsLabel: string;
     /** 管理隐藏视图开着时的开关（浏览时为 null）。 */
     manage?: BravaisHomeManage | null;
     /** 元数据行：扫描进度（本地导入 / 重扫时）。 */

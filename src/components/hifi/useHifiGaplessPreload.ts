@@ -50,7 +50,7 @@ export type HifiGaplessInput = {
 
 /**
  * 现在该排在 mpv 里的下一首，不该排时为 null：HiFi 路线上的当前这首已经载入好、mpv 正放着或停着它、不是刚接上还没被认领的那首，
- * 播放器那一侧也已经是这首歌；单曲循环（私人 FM 里不算，和 loop-file 同一条规则）时 mpv 自己循环，不排。下一首按 handleNextTrack
+ * 播放器那一侧也已经是这首歌；单曲循环（私人 FM 里也算，和 loop-file 同一条规则）时 mpv 自己循环，不排。下一首按 handleNextTrack
  * 的下标规则取，要走 HiFi，且不是同一首歌（只有一首的列表循环是重播，不是接播）。
  */
 export const hifiGaplessNextSong = (
@@ -59,7 +59,7 @@ export const hifiGaplessNextSong = (
 ): SongResult | null => {
     if (playbackRoute !== 'hifi' || !current || current.promotedByGapless || loadState !== 'ready') return null;
     if (engineTrackKey !== current.trackKey || (engineStatus !== 'playing' && engineStatus !== 'paused')) return null;
-    if (loopMode === 'one' && !isFmMode) return null;
+    if (loopMode === 'one') return null;
     if (!currentSong || getPlaybackSongKey(currentSong) !== current.songKey) return null;
     // 随机模式的下一首是这一轮排列里的那一首（handleNextTrack 也照它切），不是队列顺序里的下一首 ——
     // 按队列顺序接会无缝接到一首不会播的歌上。还没有排列、或者已经走到这一轮末尾（那时要重洗，
@@ -95,7 +95,9 @@ const followGaplessSwitch = async (track: HifiTrack, previous: HifiTrack | null,
         console.info('[HiFi] mpv switched gaplessly while a newer play was on its way, leaving the song to it', { trackKey: track.trackKey });
         return;
     }
-    await latest().handleNextTrack({ allowStopOnMissing: true, shouldNavigateToPlayer: false, autoAdvance: true });
+    await latest().handleNextTrack({
+        allowStopOnMissing: true, shouldNavigateToPlayer: false, autoAdvance: true, playedToEnd: true,
+    });
     const now = useHifiTrackStore.getState().current;
     if (!isHifiRoute() || now?.trackKey !== track.trackKey || !now.promotedByGapless) return;
     if (usePlaybackStore.getState().playerState !== PlayerState.IDLE) return;

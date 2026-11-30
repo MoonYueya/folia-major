@@ -12,9 +12,26 @@ import { describe, expect, it, vi } from 'vitest';
 
 // The way Spotify plays is read from the desktop side, which only the "does its app ask" case needs.
 const request = vi.hoisted(() => vi.fn(async (): Promise<unknown> => ({ available: true })));
-vi.mock('@/services/onlineMusic/spotify/spotifyTransport', () => ({
+const errors = vi.hoisted(() => ({
+    // A source's error as folium.sources.error makes it: its code, its sentence, and the desktop side's own word
+    // where it has one, riding on it as its cause.
+    spotifyError: (code: string, message: string, reason?: string) => {
+        const error = Object.assign(new Error(message), { code });
+        if (reason) Object.defineProperty(error, 'cause', { value: { reason }, enumerable: false });
+        return error;
+    },
+    spotifyCodeOf: (error: unknown) => (error instanceof Error && typeof (error as unknown as { code?: unknown }).code === 'string'
+        ? { code: String((error as unknown as { code: unknown }).code), message: error.message } : null),
+    spotifyReasonOf: (error: unknown) => {
+        const cause = error instanceof Error ? (error as { cause?: unknown }).cause : undefined;
+        return typeof cause === 'object' && cause !== null && typeof (cause as { reason?: unknown }).reason === 'string'
+            ? String((cause as { reason: unknown }).reason) : null;
+    },
+}));
+vi.mock('../../../sources/spotify/client/spotifyTransport', () => ({
     requestSpotify: request,
     getSpotifyTransportAvailability: () => ({ configured: true }),
+    ...errors,
 }));
 
 import { PlayerState } from '@/types';
@@ -24,7 +41,7 @@ import {
     type MediaKeyHoldFacts,
 } from '@/components/app/playback/bridges/useMediaKeyTakeoverBridge';
 import {
-    SAME_PRESS_MS, createMediaKeyPressGate, isRepeatedMediaKeyPress,
+    createMediaKeyPressGate, isRepeatedMediaKeyPress,
 } from '@/utils/mediaKeyPressGate';
 
 const require = createRequire(import.meta.url);
@@ -147,36 +164,42 @@ describe('what one press runs', () => {
         expect(planMediaKeyAction('previous', true)).toBe('replay-last');
     });
 
-    it('calls a queue played out only where it ended, not a pause or an empty queue', () => {
-        expect(isQueuePlayedOut({ playerState: PlayerState.IDLE, currentSong: song, playQueue: [song] })).toBe(true);
-        expect(isQueuePlayedOut({ playerState: PlayerState.PLAYING, currentSong: song, playQueue: [song] })).toBe(false);
-        // Paused is the listener's, not the end: play resumes where it is.
-        expect(isQueuePlayedOut({ playerState: PlayerState.PAUSED, currentSong: song, playQueue: [song] })).toBe(false);
-        expect(isQueuePlayedOut({ playerState: PlayerState.IDLE, currentSong: null, playQueue: [] })).toBe(false);
+    it('reads the end of the list from the mark that end writes, not from the transport state', () => {
+        // The queue stopped at its own end and said so.
+        expect(isQueuePlayedOut({ queuePlayedOut: true })).toBe(true);
+        // A pause in the middle of a list, and a song that is sounding: no mark, no end.
+        expect(isQueuePlayedOut({ queuePlayedOut: false })).toBe(false);
+        expect(isQueuePlayedOut({})).toBe(false);
+        // The external route leaves a paused song at the end of a played-out list: the mark stands
+        // whatever the transport says, which is what reading playerState alone could never do.
+        expect(isQueuePlayedOut({ queuePlayedOut: true, playerState: PlayerState.PAUSED } as never)).toBe(true);
     });
 });
 
 describe('one press arriving twice', () => {
-    it('drops the second of the two, and only the same key', () => {
-        expect(isRepeatedMediaKeyPress({ action: 'play-pause', atMs: 1000 }, 'play-pause', 1060)).toBe(true);
-        // Far enough apart to be two presses of the listener's.
-        expect(isRepeatedMediaKeyPress({ action: 'play-pause', atMs: 1000 }, 'play-pause', 1200)).toBe(false);
-        // next straight after play is two different presses.
-        expect(isRepeatedMediaKeyPress({ action: 'play-pause', atMs: 1000 }, 'next', 1005)).toBe(false);
-        expect(isRepeatedMediaKeyPress(null, 'next', 1005)).toBe(false);
+    it('drops the second of the two, and only the same press', () => {
+        // The main process numbers every press: the same number on both paths is one physical key.
+        expect(isRepeatedMediaKeyPress({ action: 'play-pause', atMs: 1000, pressId: 7 }, 'play-pause', 7, 1001)).toBe(true);
+        // Another number is another press of the listener's - even this soon after the first.
+        expect(isRepeatedMediaKeyPress({ action: 'play-pause', atMs: 1000, pressId: 7 }, 'play-pause', 8, 1001)).toBe(false);
+        // A press the media session reports alone carries no number: the window is all that path has.
+        expect(isRepeatedMediaKeyPress({ action: 'play-pause', atMs: 1000, pressId: 7 }, 'play-pause', null, 1060)).toBe(true);
+        expect(isRepeatedMediaKeyPress({ action: 'play-pause', atMs: 1000, pressId: 7 }, 'play-pause', null, 1200)).toBe(false);
+        expect(isRepeatedMediaKeyPress(null, 'next', null, 1005)).toBe(false);
     });
 
     it('lets one press run once across both paths that can receive it', () => {
         let nowMs = 1000;
         const gate = createMediaKeyPressGate(() => nowMs);
-        // One press: the global shortcut the main process holds comes first, and the app's own media
-        // session receives it in the same instant.
-        expect(gate.claim('play-pause')).toBe(true);
-        expect(gate.claim('play-pause')).toBe(false);
-        // Another action, or the same one long enough after, is another press.
-        expect(gate.claim('next')).toBe(true);
-        nowMs += SAME_PRESS_MS;
-        expect(gate.claim('next')).toBe(true);
+        // One press: the shortcut the main process holds takes it, numbered, and the app's own media
+        // session hears the same physical key a moment later without a number of its own.
+        expect(gate.claim('play-pause', 12)).toBe(true);
+        expect(gate.claim('play-pause', null)).toBe(false);
+        // A second press of the listener's is numbered apart and runs, however soon it comes.
+        nowMs += 40;
+        expect(gate.claim('play-pause', 13)).toBe(true);
+        // And the media session hearing that one is that press again.
+        expect(gate.claim('play-pause', null)).toBe(false);
     });
 });
 

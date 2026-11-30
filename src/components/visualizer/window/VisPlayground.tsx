@@ -12,7 +12,7 @@ import { kitTransition, useKitReducedMotion } from '../../modal/settings/kit/mot
 import StudioWindow from '../../shared/StudioWindow';
 import { visualizersRegistry } from '@/mods/folium/registries/visualizers';
 import { useFoliumRegistryEntries } from '@/mods/runtime/registry';
-import { colorWithAlpha } from '../colorMix';
+import { colorWithAlpha } from '../../../utils/colorMix';
 import { type PreviewPlaceholderId } from '../PreviewPlaceholder';
 import { VISUALIZER_REGISTRY, getVisualizerModeLabel, getVisualizerRegistryEntry } from '../registry';
 import VisPlaygroundPreviewHotspots, { type VisPlaygroundEditSection, type VisPlaygroundHotspotSection } from './VisPlaygroundPreviewHotspots';
@@ -120,7 +120,7 @@ const clampFontScale = (value: number) => Math.min(1.4, Math.max(0.85, value));
 
 
 /** How many pictures of lyric styles lie side by side under the sample: in the wide window, and where it is one column. */
-const SHELF_COLUMNS = { wide: 7, narrow: 4 };
+export const SHELF_COLUMNS = { wide: 7, narrow: 4 };
 
 const VisPlayground: React.FC<VisPlaygroundProps> = ({
     theme,

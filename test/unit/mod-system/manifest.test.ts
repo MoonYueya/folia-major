@@ -59,8 +59,9 @@ describe('validateManifest', () => {
         expect(result.ok).toBe(false);
     });
 
+    // Folium 2.0 (plan §5.1): 1 and 2 are read; anything else is not.
     it('rejects an unsupported folium version', () => {
-        const result = validateManifest({ ...validManifest, folium: 2 });
+        const result = validateManifest({ ...validManifest, folium: 3 });
         expect(result.ok).toBe(false);
         if (!result.ok) {
             expect(result.errors.join()).toContain('folium');
@@ -183,6 +184,24 @@ describe('validateManifest Folium entries and opt-ins', () => {
         }
         const all = ['visualizer.renderQuality', 'visualizer.mode', 'visualizer.tuning', 'visualizer.beatEffects'];
         expect(validateManifest({ ...validManifest, permissions: all }).value.permissions).toEqual(all);
+    });
+
+    // Folium 1.9: folium.visualizer.setBackground / setAnimationIntensity, each its own permission.
+    it('accepts visualizer.background and visualizer.animationIntensity, alone or together', () => {
+        for (const permission of ['visualizer.background', 'visualizer.animationIntensity']) {
+            const result = validateManifest({ ...validManifest, permissions: [permission] });
+            expect(result.ok, permission).toBe(true);
+            expect(result.value.permissions).toEqual([permission]);
+        }
+        const both = ['visualizer.background', 'visualizer.animationIntensity'];
+        expect(validateManifest({ ...validManifest, permissions: both }).value.permissions).toEqual(both);
+    });
+
+    // Folium 1.10: folium.theme.apply / release.
+    it('accepts theme.write', () => {
+        const result = validateManifest({ ...validManifest, permissions: ['theme.write'] });
+        expect(result.ok).toBe(true);
+        expect(result.value.permissions).toEqual(['theme.write']);
     });
 
     it('accepts an optional preview image path inside the mod directory', () => {

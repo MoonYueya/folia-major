@@ -22,6 +22,7 @@ import {
 } from '../utils/audioEqualizerModCurve';
 import { getStoredBoolean, getStoredString, removeStoredKey, setStoredBoolean, setStoredString } from './storagePrimitives';
 import { setStatusMessage } from './useStatusMessageStore';
+import { nextLoopMode } from '../utils/loopMode';
 import i18n from '../i18n/config';
 
 export const CACHE_SIZE_KEY = 'folia_cache_size';
@@ -40,6 +41,35 @@ export const ENABLE_TRANSCODE_FALLBACK_KEY = 'folia_enable_transcode_fallback';
 
 /** Whether finished plays of online NetEase tracks are reported to the signed-in account. */
 export const NETEASE_SCROBBLE_KEY = 'folia_netease_scrobble';
+// The listening report setting, one per source that takes reports (Folium 2.0 plan §7): stored under
+// `folia_playback_report:<source id>`, except where a source kept its own key before (LEGACY_PLAYBACK_REPORT_KEYS).
+export const PLAYBACK_REPORT_KEY_PREFIX = 'folia_playback_report:';
+// The one source whose setting was stored before the setting became per source: it keeps reading and writing its
+// old key, so the choice made then stands (and an older build still reads it).
+const LEGACY_PLAYBACK_REPORT_KEYS: Readonly<Record<string, string>> = { netease: NETEASE_SCROBBLE_KEY };
+
+/** Where the listening report setting of `providerId` is stored. */
+export const playbackReportStorageKey = (providerId: string): string => (
+    LEGACY_PLAYBACK_REPORT_KEYS[providerId] ?? PLAYBACK_REPORT_KEY_PREFIX + providerId
+);
+
+/*
+ * The stored listening report setting of `providerId`, read and written here only. The new keys are spelt
+ * `PLAYBACK_REPORT_KEY_PREFIX + providerId` at the call, which is how the storage key registry
+ * (dev/dedicatus/storageKeys.mjs, D507) reads a key with a variable part: as `folia_playback_report:*`.
+ */
+const readStoredPlaybackReport = (providerId: string): boolean => {
+    const legacyKey = LEGACY_PLAYBACK_REPORT_KEYS[providerId];
+    return legacyKey
+        ? getStoredBoolean(legacyKey, false)
+        : getStoredBoolean(PLAYBACK_REPORT_KEY_PREFIX + providerId, false);
+};
+
+const writeStoredPlaybackReport = (providerId: string, enable: boolean): void => {
+    const legacyKey = LEGACY_PLAYBACK_REPORT_KEYS[providerId];
+    if (legacyKey) setStoredBoolean(legacyKey, enable);
+    else setStoredBoolean(PLAYBACK_REPORT_KEY_PREFIX + providerId, enable);
+};
 
 /** Whether pause fades out and resume fades in (services/playbackFade). On unless switched off. */
 export const PLAYBACK_FADE_KEY = 'folia_playback_fade_enabled';
@@ -49,6 +79,12 @@ export const PLAYBACK_FADE_KEY = 'folia_playback_fade_enabled';
  * a skip, like a taken-down one (services/onlineMusic/failure/onlineFailureCase). Off unless asked for.
  */
 export const AUTO_SKIP_UNPLAYABLE_KEY = 'folia_auto_skip_unplayable';
+
+/**
+ * 「一轮不重复」：打乱队列、合集与歌手页的随机播放按轮洗，一轮里听过的歌排到后面，列表循环时整轮听完自动重洗
+ * （components/app/playback/shuffle）。关着时洗牌与原来一样。默认关。
+ */
+export const SHUFFLE_ROUND_NO_REPEAT_KEY = 'folia_shuffle_round_no_repeat';
 
 /**
  * Folium 1.7: the equalizer curve a mod put in place over the listener's own sound (utils/audioEqualizerModCurve.ts),
@@ -204,11 +240,17 @@ export type AudioSettingsState = {
     /** Electron-only recovery for local and Navidrome formats Chromium cannot decode. */
     enableTranscodeFallback: boolean;
     /** Report finished plays of online NetEase tracks to the signed-in account. Off by default. */
-    neteaseScrobbleEnabled: boolean;
+    /**
+     * Whether finished plays are reported to the account, by source id (off where not set). Read it with
+     * isPlaybackReportEnabled, which reads a source's stored setting the first time it is asked for.
+     */
+    playbackReportEnabled: Readonly<Record<string, boolean>>;
     /** Short fade when pausing and resuming instead of cutting the sound. On by default. */
     playbackFadeEnabled: boolean;
     /** Count down to a skip when a song is restricted or fails for an unknown reason. Off by default. */
     autoSkipUnplayable: boolean;
+    /** Shuffle in rounds: songs heard this round go after the rest; a finished round reshuffles under list loop. Off by default. */
+    shuffleRoundNoRepeat: boolean;
     audioOutputDeviceId: string;
     /** The listener's own sound, always: a mod's curve is never written into it. */
     audioEqualizerSettings: AudioEqualizerSettings;
@@ -231,9 +273,10 @@ export type AudioSettingsState = {
     handleSetQueueAddBehavior: (behavior: QueueAddBehavior) => void;
     handleToggleAutoPlayOnLaunch: (enable: boolean) => void;
     handleToggleTranscodeFallback: (enable: boolean) => void;
-    handleToggleNeteaseScrobble: (enable: boolean) => void;
+    handleSetPlaybackReport: (providerId: string, enable: boolean) => void;
     handleTogglePlaybackFade: (enable: boolean) => void;
     handleToggleAutoSkipUnplayable: (enable: boolean) => void;
+    handleToggleShuffleRoundNoRepeat: (enable: boolean) => void;
     handleSetAudioOutputDeviceId: (deviceId: string) => void;
     /*
      * The equalizer actions below return whether anything changed: the listener's settings they leave
@@ -321,10 +364,12 @@ export const useAudioSettingsStore = create<AudioSettingsState>((set, get) => ({
         typeof window !== 'undefined' && Boolean(window.electron?.requestTranscodeFallback),
     ),
     // Off unless asked for: it writes to the listener's music account, so it is never a default.
-    neteaseScrobbleEnabled: getStoredBoolean(NETEASE_SCROBBLE_KEY, false),
+    // The source with an old key (LEGACY_PLAYBACK_REPORT_KEYS) is read at start; any other when first asked for.
+    playbackReportEnabled: { netease: getStoredBoolean(NETEASE_SCROBBLE_KEY, false) },
     playbackFadeEnabled: getStoredBoolean(PLAYBACK_FADE_KEY, true),
     // Off unless asked for: skipping a song the listener picked is not something to do by default.
     autoSkipUnplayable: getStoredBoolean(AUTO_SKIP_UNPLAYABLE_KEY, false),
+    shuffleRoundNoRepeat: getStoredBoolean(SHUFFLE_ROUND_NO_REPEAT_KEY, false),
     audioOutputDeviceId: readStoredAudioOutputDeviceId(),
     audioEqualizerSettings: initialAudioEqualizerSettings,
     audioEqualizerModCurve: readStoredAudioEqualizerModCurve(initialAudioEqualizerSettings),
@@ -373,9 +418,9 @@ export const useAudioSettingsStore = create<AudioSettingsState>((set, get) => ({
         setStoredBoolean(ENABLE_TRANSCODE_FALLBACK_KEY, enable);
         set({ enableTranscodeFallback: enable });
     },
-    handleToggleNeteaseScrobble: (enable) => {
-        setStoredBoolean(NETEASE_SCROBBLE_KEY, enable);
-        set({ neteaseScrobbleEnabled: enable });
+    handleSetPlaybackReport: (providerId, enable) => {
+        writeStoredPlaybackReport(providerId, enable);
+        set(state => ({ playbackReportEnabled: { ...state.playbackReportEnabled, [providerId]: enable } }));
     },
     handleTogglePlaybackFade: (enable) => {
         setStoredBoolean(PLAYBACK_FADE_KEY, enable);
@@ -384,6 +429,10 @@ export const useAudioSettingsStore = create<AudioSettingsState>((set, get) => ({
     handleToggleAutoSkipUnplayable: (enable) => {
         setStoredBoolean(AUTO_SKIP_UNPLAYABLE_KEY, enable);
         set({ autoSkipUnplayable: enable });
+    },
+    handleToggleShuffleRoundNoRepeat: (enable) => {
+        setStoredBoolean(SHUFFLE_ROUND_NO_REPEAT_KEY, enable);
+        set({ shuffleRoundNoRepeat: enable });
     },
     handleSetAudioOutputDeviceId: (deviceId) => {
         set({ audioOutputDeviceId: deviceId });
@@ -481,17 +530,11 @@ export const useAudioSettingsStore = create<AudioSettingsState>((set, get) => ({
         get().handleSetMuted(!get().isMuted);
     },
     handleSetLoopMode: (mode, isFmMode = false) => {
-        // 私人 FM 的队列既不绕回队首也不跳到队尾（到头是去拉新曲目），所以循环模式在 FM 里不生效，
-        // 那里的播放一律按不循环算（queueLoopMode）。FM 里就不许改这个偏好：改了只是在 localStorage
-        // 里留一个和实际播放不符的值，出了 FM 之后它又冒出来。判断和提示只写在这一处，
-        // 三个调用方各自把此刻是不是 FM 递进来：交互 bridge（面板、浮动播放条、命令面板的 l）、
-        // App 里遥控窗口那条 cycle-loop-mode、模组接口的 setLoopMode。
+        // 私人 FM 的队列既不绕回队首也不跳到队尾（到头是去拉新曲目），列表循环与随机在那里没有可绕回的地方，
+        // 播放时一律按不循环算（queueLoopMode）。偏好本身照常写入：单曲循环在 FM 里和别处一样生效（#1225），
+        // 显示与轮转由 utils/loopMode 的 shownLoopMode / nextLoopMode 按 isFmMode 收窄，退出 FM 后原样回来。
         // 这个 store 不 import 播放 store：那条边会把 providerRegistry 一路拖进来，
         // 只 mock 了平台 transport 一部分的用例在导入期就会炸。
-        if (isFmMode) {
-            setStatusMessage({ type: 'info', text: i18n.t('player.loopUnavailableInFm'), nonce: Date.now() });
-            return;
-        }
         if (mode === get().loopMode) {
             return;
         }
@@ -514,17 +557,10 @@ export const useAudioSettingsStore = create<AudioSettingsState>((set, get) => ({
         });
     },
     // 四态按 不循环 → 列表循环 → 随机 → 单曲循环 转一圈：随机是一个常驻的播放模式，
-    // 所以它排在列表循环和单曲循环之间，而不是按钮上的一个一次性动作。
+    // 所以它排在列表循环和单曲循环之间，而不是按钮上的一个一次性动作。私人 FM 里跳过列表循环与随机
+    // （nextLoopMode 按 isFmMode 收窄），但存下来的偏好照常写，退出 FM 后原样回来。
     handleToggleLoopMode: (isFmMode = false) => {
-        const prev = get().loopMode;
-        const next = prev === 'off'
-            ? 'all'
-            : prev === 'all'
-                ? 'shuffle'
-                : prev === 'shuffle'
-                    ? 'one'
-                    : 'off';
-        get().handleSetLoopMode(next, isFmMode);
+        get().handleSetLoopMode(nextLoopMode(get().loopMode, isFmMode), isFmMode);
     },
 }));
 
@@ -539,9 +575,10 @@ export const selectAudioSettingsSnapshot = (state: AudioSettingsState) => ({
     queueAddBehavior: state.queueAddBehavior,
     autoPlayOnLaunch: state.autoPlayOnLaunch,
     enableTranscodeFallback: state.enableTranscodeFallback,
-    neteaseScrobbleEnabled: state.neteaseScrobbleEnabled,
+    playbackReportEnabled: state.playbackReportEnabled,
     playbackFadeEnabled: state.playbackFadeEnabled,
     autoSkipUnplayable: state.autoSkipUnplayable,
+    shuffleRoundNoRepeat: state.shuffleRoundNoRepeat,
     audioOutputDeviceId: state.audioOutputDeviceId,
     audioEqualizerSettings: state.audioEqualizerSettings,
     isAudioEqualizerOpen: state.isAudioEqualizerOpen,
@@ -554,9 +591,10 @@ export const selectAudioSettingsSnapshot = (state: AudioSettingsState) => ({
     handleSetQueueAddBehavior: state.handleSetQueueAddBehavior,
     handleToggleAutoPlayOnLaunch: state.handleToggleAutoPlayOnLaunch,
     handleToggleTranscodeFallback: state.handleToggleTranscodeFallback,
-    handleToggleNeteaseScrobble: state.handleToggleNeteaseScrobble,
+    handleSetPlaybackReport: state.handleSetPlaybackReport,
     handleTogglePlaybackFade: state.handleTogglePlaybackFade,
     handleToggleAutoSkipUnplayable: state.handleToggleAutoSkipUnplayable,
+    handleToggleShuffleRoundNoRepeat: state.handleToggleShuffleRoundNoRepeat,
     handleSetAudioOutputDeviceId: state.handleSetAudioOutputDeviceId,
     handleSetAudioEqualizerSettings: state.handleSetAudioEqualizerSettings,
     handleApplyAudioSoundPreset: state.handleApplyAudioSoundPreset,
@@ -572,3 +610,9 @@ export const selectAudioSettingsSnapshot = (state: AudioSettingsState) => ({
 export const handleSetVolume = (val: number) => useAudioSettingsStore.getState().handleSetVolume(val);
 export const handleToggleMute = () => useAudioSettingsStore.getState().handleToggleMute();
 export const setAudioQuality = (quality: AudioQuality) => useAudioSettingsStore.getState().setAudioQuality(quality);
+
+/** Whether finished plays of `providerId`'s songs are reported to its account; a source not asked about yet is read from storage. */
+export const isPlaybackReportEnabled = (state: Pick<AudioSettingsState, 'playbackReportEnabled'>, providerId: string | null | undefined): boolean => {
+    if (!providerId) return false;
+    return state.playbackReportEnabled[providerId] ?? readStoredPlaybackReport(providerId);
+};

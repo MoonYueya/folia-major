@@ -1,216 +1,191 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-    buildShuffleOrder,
-    emptyShuffleRound,
-    nextPlayableShuffleIndexWithinRound,
-    prevShuffleIndexFromRound,
-    queueOrderSignature,
-    resolveTransitionTarget,
-    shuffleCurrentQueueIndex,
-    stepBackShuffleRound,
-    stepShuffleRound,
-    syncShuffleRound,
+    decideRoundStep,
+    isRoundQueue,
+    queueFingerprint,
+    queueOrderHash,
+    shuffleForRound,
     type ShuffleRoundState,
-} from '../../../src/utils/playbackNeighbors';
-import { readShuffleRound, setShuffleRound, usePlaybackStore } from '../../../src/stores/usePlaybackStore';
-import { getPlaybackSongKey } from '../../../src/utils/appPlaybackGuards';
-import type { SongResult } from '../../../src/types';
+} from '@/components/app/playback/shuffle/shuffleRound';
+import { readShuffleRoundState, SHUFFLE_ROUND_STATE_KEY, writeShuffleRoundState } from '@/components/app/playback/shuffle/shuffleRoundState';
 
 // test/unit/playback/shuffleRound.test.ts
-// 一轮随机的胶水：什么时候洗、什么时候重洗、队列改过之后怎么重锚、上一首从哪儿弹，
-// 以及「拿不到排列」时过渡目标报的是什么原因（automix 的日志不许把随机当成队列到头）。
-// 这些规则住在 playbackNeighbors 的纯函数里，状态住在 usePlaybackStore；这里两半一起验。
+// 「一轮不重复」的规则：听过的排到后面、整轮听完清零、播不了的不拦住一轮、只认洗出来的那一队、同一批歌接着
+// 上一轮；切歌时记下 / 重洗的判断；存下来的那一轮读坏数据时的容错。
 
-const song = (id: string): SongResult => ({
-    id,
-    name: 'song ' + id,
-    artists: [],
-    album: {} as SongResult['album'],
-    durationMs: 1000,
-    sourceRef: { kind: 'online', providerId: 'netease', mediaId: id },
-} as SongResult);
+const keyOf = (song: string) => song;
+const SONGS = ['a', 'b', 'c', 'd', 'e', 'f'];
+const round = (order: string[], played: string[]): ShuffleRoundState => (
+    { fingerprint: queueFingerprint(order), orderHash: queueOrderHash(order), played }
+);
 
-const queueOf = (...ids: string[]): SongResult[] => ids.map(song);
-const keyOf = (item: SongResult): string => getPlaybackSongKey(item);
-
-const FIXED_RANDOM = 0.5;
-const fixed = (...values: number[]) => {
-    let index = 0;
-    return () => values[index++ % values.length];
-};
-const roundOf = (queue: SongResult[], order: number[], played: number[]): ShuffleRoundState => ({
-    order,
-    signature: queueOrderSignature(queue),
-    history: played.map(index => ({ key: keyOf(queue[index]), index })),
-});
-
-beforeEach(() => setShuffleRound(null));
-
-describe('进入随机模式时的第一轮', () => {
-    it('此刻这首排在第一位，队列没变时再取就是同一份', () => {
-        const queue = queueOf('a', 'b', 'c', 'd');
-        const round = syncShuffleRound(emptyShuffleRound(), queue, queue[1], fixed(FIXED_RANDOM));
-        expect(round.order[0]).toBe(1);
-        expect([...round.order].sort((a, b) => a - b)).toEqual([0, 1, 2, 3]);
-        expect(round.signature).toBe(queueOrderSignature(queue));
-        expect(syncShuffleRound(round, queue, queue[1], fixed(FIXED_RANDOM))).toBe(round);
-    });
-
-    // 位置式的上一首是排列末位，而末位是这一轮还没放过的一首。刚进随机时按上一首绝不能跳到那儿。
-    it('本轮只有此刻这一首时上一首没有去处，不会跳到这一轮没放过的末位', () => {
-        const queue = queueOf('a', 'b', 'c', 'd');
-        const round = syncShuffleRound(emptyShuffleRound(), queue, queue[1], fixed(FIXED_RANDOM));
-        expect(stepBackShuffleRound(round, queue, queue[1], fixed(FIXED_RANDOM)).index).toBe(-1);
-        // 老规则（只按排列位置）在这里给的是排列末位 —— 正是那次审查抓到的跳转
-        expect(prevShuffleIndexFromRound(queue, round.order, [], 1)).toBe(round.order[round.order.length - 1]);
+describe('queue hashes', () => {
+    it('fingerprints the batch regardless of order, and hashes the order itself', () => {
+        expect(queueFingerprint(['a', 'b', 'c'])).toBe(queueFingerprint(['c', 'a', 'b']));
+        expect(queueFingerprint(['a', 'b', 'c'])).not.toBe(queueFingerprint(['a', 'b', 'd']));
+        expect(queueFingerprint(['a', 'b'])).not.toBe(queueFingerprint(['a', 'b', 'b']));
+        expect(queueFingerprint(['ab', 'c'])).not.toBe(queueFingerprint(['a', 'bc']));
+        expect(queueOrderHash(['a', 'b', 'c'])).not.toBe(queueOrderHash(['c', 'a', 'b']));
     });
 });
 
-describe('下一首与重洗', () => {
-    it('顺着这一轮往下走，不重放已经放过的', () => {
-        const queue = queueOf('a', 'b', 'c', 'd');
-        const round = roundOf(queue, [0, 3, 1, 2], [0]);
-        expect(stepShuffleRound(round, queue, queue[0], () => true, fixed(FIXED_RANDOM)).index).toBe(3);
+describe('shuffleForRound', () => {
+    it('starts the first round with the whole batch shuffled when nothing is kept', () => {
+        const { queue, state, newRound } = shuffleForRound({ songs: SONGS, keyOf, pinnedIndex: -1, state: null });
+        expect([...queue].sort()).toEqual(SONGS);
+        expect(newRound).toBe(false);
+        expect(state.played).toEqual([]);
+        expect(isRoundQueue(state, queue)).toBe(true);
+        expect(state.fingerprint).toBe(queueFingerprint(SONGS));
     });
 
-    it('走到排列最后一首就重洗，重洗后当前这首仍在最前，下一首来自新排列', () => {
-        const queue = queueOf('a', 'b', 'c', 'd');
-        const round = roundOf(queue, [2, 0, 1, 3], [2, 0, 1, 3]);
-        const step = stepShuffleRound(round, queue, queue[3], () => true, fixed(0.1, 0.8, 0.4));
-        expect(step.round.order[0]).toBe(3);
-        expect(new Set(step.round.order)).toEqual(new Set([0, 1, 2, 3]));
-        expect(step.index).toBe(step.round.order[1]);
-        expect(step.round.signature).toBe(queueOrderSignature(queue));
-        // 一轮放完重洗不会把历史清掉：上一首还得回到这一轮真正放过的那些，
-        // 而这一轮新选中的那首压在最后。整条历史一起比，多推一条就会红。
-        expect(step.round.history.map(entry => entry.index)).toEqual([2, 0, 1, 3, step.round.order[1]]);
+    it('pins the playing song first, counts it heard, and puts the songs heard this round after the rest', () => {
+        const kept = round(SONGS, ['a', 'b']);
+        for (let run = 0; run < 20; run += 1) {
+            const { queue, state, newRound } = shuffleForRound({ songs: SONGS, keyOf, pinnedIndex: 2, state: kept });
+            expect(newRound).toBe(false);
+            expect(queue[0]).toBe('c');
+            expect([...queue.slice(1, 4)].sort()).toEqual(['d', 'e', 'f']);
+            expect([...queue.slice(4)].sort()).toEqual(['a', 'b']);
+            expect([...state.played].sort()).toEqual(['a', 'b', 'c']);
+        }
     });
 
-    it('这一轮里一首能播的都没有时给出 -1，不绕回本轮开头', () => {
-        const queue = queueOf('a', 'b', 'c');
-        const round = roundOf(queue, [0, 1, 2], [0]);
-        expect(stepShuffleRound(round, queue, queue[0], () => false, fixed(FIXED_RANDOM)).index).toBe(-1);
+    it('carries the round of the same batch into a new queue (a shuffle-play of the same playlist again)', () => {
+        const kept = round(['f', 'e', 'd', 'c', 'b', 'a'], ['f', 'e', 'd']);
+        const { queue } = shuffleForRound({ songs: SONGS, keyOf, pinnedIndex: -1, state: kept });
+        expect([...queue.slice(0, 3)].sort()).toEqual(['a', 'b', 'c']);
+        expect([...queue.slice(3)].sort()).toEqual(['d', 'e', 'f']);
     });
 
-    it('没得播时把这一轮原样递回来，调用方据此不写 store', () => {
-        const queue = queueOf('a', 'b', 'c');
-        const round = roundOf(queue, [0, 1, 2], [0]);
-        // 队列没变、排列里还有位置、只是下一首不能播：这一轮没有任何变化
-        expect(stepShuffleRound(round, queue, queue[0], () => false, fixed(FIXED_RANDOM)).round).toBe(round);
-        // 上一首在这份历史里没有更早的歌，同样不产生新的一轮
-        expect(stepBackShuffleRound(round, queue, queue[0], fixed(FIXED_RANDOM)).round).toBe(round);
-    });
-});
-
-describe('上一首', () => {
-    // 队列被编辑过（这里在前面插了一首，下标全变）之后，上一首仍要回到刚放过那首。
-    it('队列编辑后下标错位，上一首还是刚放过那首', () => {
-        const queue = queueOf('a', 'b', 'c', 'd');
-        const played = stepShuffleRound(roundOf(queue, [0, 1, 2, 3], [0]), queue, queue[0], () => true, fixed(FIXED_RANDOM));
-        const playing = queue[played.index];
-        const edited = [song('x'), ...queue];
-        const step = stepBackShuffleRound(played.round, edited, playing, fixed(FIXED_RANDOM));
-        expect(edited[step.index].name).toBe('song a');
+    it('does not carry a round of another batch', () => {
+        const kept: ShuffleRoundState = { ...round(['x', 'y'], []), played: ['a', 'b', 'c'] };
+        const { state } = shuffleForRound({ songs: SONGS, keyOf, pinnedIndex: 0, state: kept });
+        expect(state.played).toEqual(['a']);
     });
 
-    // 手动点了队列里另一首之后，上一首是点之前那首（历史顶部是它，不是被点的那首）。
-    it('手动点队列里另一首再按上一首，回到点之前那首', () => {
-        const queue = queueOf('a', 'b', 'c', 'd');
-        const round = roundOf(queue, [0, 1, 2, 3], [0, 1]);
-        const step = stepBackShuffleRound(round, queue, queue[3], fixed(FIXED_RANDOM));
-        expect(queue[step.index].name).toBe('song b');
+    it('starts a new round once every song was heard, keeping only the playing one', () => {
+        const { queue, state, newRound } = shuffleForRound({ songs: SONGS, keyOf, pinnedIndex: 5, state: round(SONGS, [...SONGS]) });
+        expect(newRound).toBe(true);
+        expect(queue[0]).toBe('f');
+        expect(state.played).toEqual(['f']);
     });
 
-    it('从历史里弹出去之后，再按一次继续往前', () => {
-        const queue = queueOf('a', 'b', 'c');
-        const first = stepBackShuffleRound(roundOf(queue, [0, 1, 2], [0, 1, 2]), queue, queue[2], fixed(FIXED_RANDOM));
-        expect(queue[first.index].name).toBe('song b');
-        const second = stepBackShuffleRound(first.round, queue, queue[first.index], fixed(FIXED_RANDOM));
-        expect(queue[second.index].name).toBe('song a');
+    it('does not let a song that never plays hold the round open', () => {
+        // 'f' cannot be played (a greyed-out song): every song that can was heard, so this is a new round.
+        const counts = (song: string) => song !== 'f';
+        const { newRound } = shuffleForRound({ songs: SONGS, keyOf, pinnedIndex: 0, state: round(SONGS, ['a', 'b', 'c', 'd', 'e']), counts });
+        expect(newRound).toBe(true);
+    });
+
+    it('shuffles with the given draws (Fisher–Yates over each part)', () => {
+        const { queue } = shuffleForRound({ songs: ['a', 'b', 'c'], keyOf, pinnedIndex: -1, state: null, random: () => 0 });
+        expect(queue).toEqual(['b', 'c', 'a']);
     });
 });
 
-describe('队列被改动', () => {
-    it('本轮剩余重洗，签名跟着换，历史留着', () => {
-        const queue = queueOf('a', 'b', 'c');
-        const round = roundOf(queue, [0, 1, 2], [0, 1]);
-        const edited = queueOf('a', 'b', 'c', 'd');
-        const synced = syncShuffleRound(round, edited, edited[1], fixed(FIXED_RANDOM));
-        expect(synced).not.toBe(round);
-        expect(synced.signature).toBe(queueOrderSignature(edited));
-        expect(synced.order[0]).toBe(1);
-        expect(new Set(synced.order)).toEqual(new Set([0, 1, 2, 3]));
-        expect(synced.history.map(entry => entry.index)).toEqual([0, 1]);
+describe('decideRoundStep', () => {
+    const order = ['b', 'a', 'c'];
+    const kept = round(order, ['b']);
+    const step = (overrides: Partial<Parameters<typeof decideRoundStep>[0]>) => decideRoundStep({
+        state: kept, keys: order, currentKey: 'a', countedKeys: order, loopMode: 'all', ...overrides,
     });
 
-    it('被删掉的那首从历史里掉出去，上一首顺到还在的那首', () => {
-        const queue = queueOf('a', 'b', 'c');
-        const round = roundOf(queue, [0, 1, 2], [0, 1, 2]);
-        const edited = queueOf('a', 'c');
-        const synced = syncShuffleRound(round, edited, edited[1], fixed(FIXED_RANDOM));
-        expect(synced.history.map(entry => entry.index)).toEqual([0, 1]);
-        const step = stepBackShuffleRound(round, edited, edited[1], fixed(FIXED_RANDOM));
-        expect(edited[step.index].name).toBe('song a');
-    });
-});
-
-describe('同一首在队列里排了两次', () => {
-    // 按 key 反查会拿到前一个副本，播到第二个副本之后排列位置就错位了。
-    it('播到第二个副本时按排列接着走，不会退回第一个副本', () => {
-        const queue = [song('a'), song('b'), song('a')];
-        const round = roundOf(queue, [0, 2, 1], [0, 2]);
-        expect(shuffleCurrentQueueIndex(queue, queue[2], round.history)).toBe(2);
-        expect(stepShuffleRound(round, queue, queue[2], () => true, fixed(FIXED_RANDOM)).index).toBe(1);
-    });
-});
-
-describe('过渡目标的原因', () => {
-    it('随机模式下拿不到排列时说的是没有排列，不是队列到头', () => {
-        const queue = queueOf('a', 'b', 'c');
-        expect(resolveTransitionTarget(queue, queue[0], 'shuffle', false, null))
-            .toEqual({ song: null, reason: 'shuffle-order-unknown' });
-        expect(resolveTransitionTarget(queue, queue[0], 'shuffle', false, { order: [], history: [] }).reason)
-            .toBe('shuffle-order-unknown');
-        // 有排列、只是排列里没有这一首：是另一回事，日志不该让人去查「为什么没有排列」
-        expect(resolveTransitionTarget(queue, queue[1], 'shuffle', false, { order: [0, 2], history: [] }).reason)
-            .toBe('shuffle-current-not-in-order');
+    it('notes the playing song of the queue it shuffled', () => {
+        expect(step({})).toEqual({ kind: 'write', state: { ...kept, played: ['b', 'a'] } });
+        // Already heard: nothing to write.
+        expect(step({ currentKey: 'b' })).toEqual({ kind: 'none' });
     });
 
-    it('随机模式下按这一轮的排列给下一首，走到末尾则说是这一轮放完了', () => {
-        const queue = queueOf('a', 'b', 'c');
-        const round = roundOf(queue, [0, 2, 1], [0]);
-        expect(resolveTransitionTarget(queue, queue[0], 'shuffle', false, round)).toEqual({ song: queue[2], reason: 'ok' });
-        expect(resolveTransitionTarget(queue, queue[1], 'shuffle', false, round).reason).toBe('shuffle-round-end');
+    it('leaves any other queue alone: reordered, grown, not shuffled at all, or a song not in it', () => {
+        expect(step({ keys: ['a', 'b', 'c'] })).toEqual({ kind: 'none' });
+        expect(step({ keys: [...order, 'd'] })).toEqual({ kind: 'none' });
+        expect(step({ state: null })).toEqual({ kind: 'none' });
+        expect(step({ currentKey: 'z' })).toEqual({ kind: 'none' });
     });
 
-    it('不循环走到队尾才是队列到头，列表循环绕回队首', () => {
-        const queue = queueOf('a', 'b');
-        expect(resolveTransitionTarget(queue, queue[1], 'off', false)).toEqual({ song: null, reason: 'queue-end' });
-        expect(resolveTransitionTarget(queue, queue[1], 'all', false).song).toBe(queue[0]);
-        // 私人 FM 里随机按不循环算：队尾那首的后继是现拉回来的，此刻叫不出名字
-        expect(resolveTransitionTarget(queue, queue[1], 'shuffle', true).reason).toBe('fm-next-unfetched');
+    it('reshuffles a finished round only under list loop', () => {
+        const almost = round(order, ['b', 'a']);
+        expect(step({ state: almost, currentKey: 'c' })).toEqual({ kind: 'reshuffle' });
+        expect(step({ state: almost, currentKey: 'c', loopMode: 'off' })).toEqual({ kind: 'write', state: { ...almost, played: ['b', 'a', 'c'] } });
+        expect(step({ state: almost, currentKey: 'c', loopMode: 'one' })).toEqual({ kind: 'write', state: { ...almost, played: ['b', 'a', 'c'] } });
+    });
+
+    it('finishes a round without the songs that cannot play', () => {
+        expect(step({ state: round(order, ['b']), currentKey: 'a', countedKeys: ['b', 'a'] })).toEqual({ kind: 'reshuffle' });
+    });
+
+    it('does not reshuffle when nothing but the playing song can play (a reshuffle would finish at once, forever)', () => {
+        // 'b' and 'c' are greyed out: the round is "finished" as soon as 'a' plays, and so is every round after it.
+        expect(step({ state: round(order, ['b']), countedKeys: ['a'] })).toEqual({ kind: 'write', state: { ...kept, played: ['b', 'a'] } });
+        expect(step({ state: round(order, ['a']), countedKeys: ['a'] })).toEqual({ kind: 'none' });
+        // The same song twice in the queue is still only the playing one.
+        const twice = ['a', 'b', 'a'];
+        expect(step({ state: round(twice, ['a']), keys: twice, countedKeys: ['a', 'a'] })).toEqual({ kind: 'none' });
+        // A queue of one song never reshuffles either.
+        expect(step({ state: round(['a'], ['a']), keys: ['a'], countedKeys: ['a'] })).toEqual({ kind: 'none' });
+    });
+
+    it('settles after shuffling a queue where only the playing song can play', () => {
+        const counts = (song: string) => song === 'a';
+        const shuffled = shuffleForRound({ songs: order, keyOf, pinnedIndex: 1, state: null, counts });
+        expect(shuffled.queue[0]).toBe('a');
+        expect(shuffled.state.played).toEqual(['a']);
+        expect(decideRoundStep({
+            state: shuffled.state, keys: shuffled.queue, currentKey: 'a', countedKeys: ['a'], loopMode: 'all',
+        })).toEqual({ kind: 'none' });
+    });
+
+    it('does not reshuffle again right after a reshuffle (only the playing song is heard then)', () => {
+        const reshuffled = shuffleForRound({ songs: order, keyOf, pinnedIndex: 2, state: round(order, [...order]) });
+        expect(decideRoundStep({
+            state: reshuffled.state, keys: reshuffled.queue, currentKey: 'c', countedKeys: order, loopMode: 'all',
+        })).toEqual({ kind: 'none' });
     });
 });
 
-describe('store 里这一轮', () => {
-    it('排列、签名、历史一次写入，清空也一次清空', () => {
-        const round: ShuffleRoundState = {
-            order: [1, 0],
-            signature: 'sig',
-            history: [{ key: 'k', index: 1 }],
+describe('the kept round', () => {
+    let values: Map<string, string>;
+    let failWrites: boolean;
+    beforeEach(() => {
+        values = new Map();
+        failWrites = false;
+        const storage = {
+            getItem: (key: string) => values.get(key) ?? null,
+            setItem: (key: string, value: string) => {
+                if (failWrites) throw new DOMException('full', 'QuotaExceededError');
+                values.set(key, String(value));
+            },
+            removeItem: (key: string) => { values.delete(key); },
         };
-        setShuffleRound(round);
-        expect(readShuffleRound()).toEqual(round);
-        expect(usePlaybackStore.getState().shuffleOrder).toEqual([1, 0]);
-        expect(usePlaybackStore.getState().shuffleSignature).toBe('sig');
-        setShuffleRound(null);
-        expect(readShuffleRound()).toEqual(emptyShuffleRound());
-        expect(usePlaybackStore.getState().shuffleOrder).toBeNull();
+        vi.stubGlobal('localStorage', storage);
+        vi.stubGlobal('window', { localStorage: storage });
+    });
+    afterEach(() => {
+        vi.unstubAllGlobals();
+        vi.restoreAllMocks();
     });
 
-    it('buildShuffleOrder 给的是当前曲在前的一个排列（重洗时也照这个起点）', () => {
-        const order = buildShuffleOrder(4, 2, fixed(0.3, 0.7, 0.5));
-        expect(order[0]).toBe(2);
-        expect(new Set(order)).toEqual(new Set([0, 1, 2, 3]));
+    it('reads back what was written', () => {
+        const kept = round(SONGS, ['a']);
+        writeShuffleRoundState(kept);
+        expect(readShuffleRoundState()).toEqual(kept);
+    });
+
+    it('reads nothing from a missing, broken or foreign value', () => {
+        expect(readShuffleRoundState()).toBeNull();
+        values.set(SHUFFLE_ROUND_STATE_KEY, '{not json');
+        expect(readShuffleRoundState()).toBeNull();
+        values.set(SHUFFLE_ROUND_STATE_KEY, JSON.stringify({ fingerprint: 'x', order: ['a'], played: ['a'] }));
+        expect(readShuffleRoundState()).toBeNull();
+        values.set(SHUFFLE_ROUND_STATE_KEY, JSON.stringify({ fingerprint: 'x', orderHash: 'y', played: [1] }));
+        expect(readShuffleRoundState()).toBeNull();
+    });
+
+    it('does not throw when the round cannot be saved', () => {
+        failWrites = true;
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        expect(() => writeShuffleRoundState(round(SONGS, []))).not.toThrow();
+        expect(warn).toHaveBeenCalled();
     });
 });

@@ -26,7 +26,11 @@ export type CoreSurfaceParams = {
     canResyncFolder: boolean;
     canResyncAllFolders: boolean;
     canOrganizeSongInfo: boolean;
+    canReorderPlaylist: boolean;
     canExportPlaylist: boolean;
+    /** 平台歌单 / 专辑能存成 Folia 歌单；转存来的 Folia 歌单能从原歌单更新（都只打开对话框）。 */
+    canSaveToFolia: boolean;
+    canRefreshFromOrigin: boolean;
     canEditEntity: boolean;
     /** 本地文件夹 / 专辑 / 歌单能设自定义封面（只打开对话框，不随来源动作禁用）。 */
     canSetCover: boolean;
@@ -51,6 +55,8 @@ export type CoreSurfaceParams = {
     sortDirection: LocalSongFolderSortDirection;
 
     playFiltered: () => void;
+    /** 随机播放当前范围；没有时（suite 没做这个入口）不发布 shuffle-play-filtered。 */
+    shufflePlayFiltered?: () => void;
     enqueueFiltered: () => void;
     /** 收进速记簿；没有时（宿主没给 collectTracks）不发布 collect-filtered。 */
     collectFiltered?: () => void;
@@ -59,7 +65,10 @@ export type CoreSurfaceParams = {
     resyncFolder: () => void;
     resyncAllFolders: () => void;
     organizeSongInfo: () => void;
+    reorderPlaylist: () => void;
     exportPlaylist: () => void;
+    saveToFolia: () => void;
+    refreshFromOrigin: () => void;
     editEntity: () => void;
     setCover: () => void;
     toggleSubscribe: () => void;
@@ -102,6 +111,8 @@ export type CoreSurfaceInputs = {
     /** 重新拉取此刻可用（useCollectionActions 的 capabilities.reload.enabled）。 */
     canReloadOnlineCollection: boolean;
     playFiltered: () => void;
+    /** 随机播放当前范围（useCollectionActions 的 shuffleScope）；suite 没有这个入口时不给。 */
+    shufflePlayFiltered?: () => void;
     enqueueFiltered: () => void;
     /** 收进速记簿（useCollectionActions 的 collectScope）；宿主不支持时不给。 */
     collectFiltered?: () => void;
@@ -151,7 +162,10 @@ export const buildCoreSurfaceParams = (
         canResyncFolder: hasController && capabilities.resyncFolder.supported,
         canResyncAllFolders: hasController && capabilities.resyncAllFolders.supported,
         canOrganizeSongInfo: hasController && capabilities.organizeSongInfo.supported,
+        canReorderPlaylist: hasController && capabilities.reorderPlaylist.supported,
         canExportPlaylist: hasController && capabilities.exportPlaylist.supported,
+        canSaveToFolia: hasController && capabilities.saveToFolia.supported,
+        canRefreshFromOrigin: hasController && capabilities.refreshFromOrigin.supported,
         canEditEntity: hasController && capabilities.editEntity.supported,
         canSetCover: hasController && capabilities.setCover.supported,
         canToggleSubscribe: hasController && capabilities.subscribe.supported,
@@ -164,6 +178,7 @@ export const buildCoreSurfaceParams = (
         sortDirection: inputs.sortDirection,
 
         playFiltered: inputs.playFiltered,
+        shufflePlayFiltered: inputs.shufflePlayFiltered,
         enqueueFiltered: inputs.enqueueFiltered,
         collectFiltered: inputs.collectFiltered,
         setSortField: inputs.setSortField,
@@ -173,7 +188,10 @@ export const buildCoreSurfaceParams = (
         resyncFolder: () => void mutations?.resyncFolder(),
         resyncAllFolders: () => void mutations?.resyncAllFolders(),
         organizeSongInfo: () => void mutations?.organizeSongInfo(),
+        reorderPlaylist: () => void mutations?.reorderPlaylist(),
         exportPlaylist: () => void mutations?.exportPlaylist(),
+        saveToFolia: () => void mutations?.saveToFolia(),
+        refreshFromOrigin: () => void mutations?.refreshFromOrigin(),
         editEntity: () => void mutations?.editEntity(),
         setCover: () => void mutations?.setCover(),
         toggleSubscribe: () => void mutations?.toggleSubscribe(),
@@ -186,6 +204,7 @@ export const buildCoreSurfaceParams = (
  */
 export const GRID_SURFACE_ACTION_SOURCES: Readonly<Record<GridSurfaceActionId, { action: LibraryActionId } | { extra: string }>> = {
     'play-filtered': { action: 'play-scope' },
+    'shuffle-play-filtered': { action: 'shuffle-scope' },
     'enqueue-filtered': { action: 'enqueue-scope' },
     'collect-filtered': { action: 'collect-scope' },
     'sort-file-name': { action: 'sort' },
@@ -197,7 +216,10 @@ export const GRID_SURFACE_ACTION_SOURCES: Readonly<Record<GridSurfaceActionId, {
     'resync-folder': { action: 'resync-folder' },
     'resync-all-folders': { action: 'resync-all-folders' },
     'organize-song-info': { action: 'organize-song-info' },
+    'reorder-playlist': { action: 'reorder-playlist' },
     'export-playlist': { action: 'export-playlist' },
+    'save-to-folia': { action: 'save-to-folia' },
+    'refresh-from-origin': { action: 'refresh-from-origin' },
     'edit-entity': { action: 'edit-entity' },
     'set-cover': { action: 'set-cover' },
     'toggle-edit-mode': { extra: 'toggle-edit-mode' },
@@ -224,6 +246,7 @@ export const buildGridSurfaceState = (params: GridSurfaceParams): GridSurfaceSta
     const availableActions: GridSurfaceActionId[] = [];
     if (hasTracks) {
         availableActions.push('play-filtered', 'enqueue-filtered');
+        if (params.shufflePlayFiltered) availableActions.push('shuffle-play-filtered');
         if (params.collectFiltered) availableActions.push('collect-filtered');
     }
     if (params.supportsLocalTrackSorting) {
@@ -244,9 +267,12 @@ export const buildGridSurfaceState = (params: GridSurfaceParams): GridSurfaceSta
     if (params.canOrganizeSongInfo) {
         availableActions.push('organize-song-info');
     }
+    if (params.canReorderPlaylist) availableActions.push('reorder-playlist');
     if (params.canExportPlaylist && canRunSourceAction) {
         availableActions.push('export-playlist');
     }
+    if (params.canSaveToFolia) availableActions.push('save-to-folia');
+    if (params.canRefreshFromOrigin) availableActions.push('refresh-from-origin');
     if (params.canEditEntity) {
         availableActions.push('edit-entity');
     }
@@ -298,6 +324,7 @@ export const runGridSurfaceAction = (action: GridSurfaceActionId, params: GridSu
 
     switch (action) {
         case 'play-filtered': return params.playFiltered();
+        case 'shuffle-play-filtered': return params.shufflePlayFiltered?.();
         case 'enqueue-filtered': return params.enqueueFiltered();
         case 'collect-filtered': return params.collectFiltered?.();
         case 'sort-toggle-direction': return params.setSortDirection(params.sortDirection === 'asc' ? 'desc' : 'asc');
@@ -306,7 +333,10 @@ export const runGridSurfaceAction = (action: GridSurfaceActionId, params: GridSu
         case 'resync-folder': return params.resyncFolder();
         case 'resync-all-folders': return params.resyncAllFolders();
         case 'organize-song-info': return params.organizeSongInfo();
+        case 'reorder-playlist': return params.reorderPlaylist();
         case 'export-playlist': return params.exportPlaylist();
+        case 'save-to-folia': return params.saveToFolia();
+        case 'refresh-from-origin': return params.refreshFromOrigin();
         case 'edit-entity': return params.editEntity();
         case 'set-cover': return params.setCover();
         case 'toggle-edit-mode': return params.toggleEditMode();

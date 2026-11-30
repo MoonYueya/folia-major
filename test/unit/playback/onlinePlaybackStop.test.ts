@@ -52,6 +52,7 @@ vi.mock('@/stores/useAudioSettingsStore', () => ({
 }));
 vi.mock('@/stores/useSearchNavigationStore', () => ({
     useSearchNavigationStore: (selector: (state: unknown) => unknown) => selector({}),
+    setLocalSearchCollectionsReader: () => {},
 }));
 vi.mock('@/services/hostExtensionHooks', () => ({ hasBeforePlayHook: () => false, lyricsForNoLyrics: () => null, notifyPlaybackFailed: vi.fn() }));
 // 这些歌由平台自己的播放器放（Spotify 官方客户端就是这样）：跳过去的下一首走的是外部分支。
@@ -97,7 +98,7 @@ vi.mock('@/utils/onlineLyricsState', () => ({ loadOnlineLyricsState: vi.fn(async
 const { useEffect } = await import('react');
 const { usePlaybackQueueController } = await import('@/components/app/playback/start/usePlaybackQueueController');
 const { usePlaybackStore } = await import('@/stores/usePlaybackStore');
-const { useStatusMessageStore } = await import('@/stores/useStatusMessageStore');
+const { useStatusMessageStore, dropWaitingStatusLoaders } = await import('@/stores/useStatusMessageStore');
 const { loadOnlineSongAudioSource } = await import('@/services/onlinePlayback');
 const { isSongUnavailable } = await import('@/services/onlineMusic/songAvailability');
 const { omni } = await import('@/services/onlineMusic/omni');
@@ -108,7 +109,9 @@ const { notifyPlaybackFailed } = await import('@/services/hostExtensionHooks');
 const { askForSong, askedSongKeyRef, dropPlaysInFlight, startOfAskedSong } = await import('@/components/app/playback/currentSong');
 const { mediaFailureOf, onlineFailureOf } = await import('@/services/onlineMusic/failure/onlineFailureCase');
 const { useLoginWindowStore } = await import('@/components/login/loginWindowStore');
-const { neteaseAnswerError } = await import('@/services/onlineMusic/netease/neteaseFailure');
+const { neteaseAnswerError } = await import('../../../sources/netease/core/neteaseFailure');
+// The NetEase source's errors are made through its env (createSource): the core is made for that.
+await (await import('../helpers/neteaseSource')).createNeteaseCore();
 const { hifiTransport } = await import('@/services/hifi/hifiPlayback');
 const { noteWholeQueueWrite } = await import('@/services/wholeQueueWrites');
 const notified = vi.mocked(notifyPlaybackFailed);
@@ -162,6 +165,7 @@ beforeEach(() => {
     // The song that plays is the one the player was last asked for (currentSong.ts), as App leaves it.
     askForSong(songs[0]);
     useStatusMessageStore.setState({ message: null });
+    dropWaitingStatusLoaders();
 });
 afterEach(() => {
     effectCleanups.splice(0).forEach(cleanup => cleanup());

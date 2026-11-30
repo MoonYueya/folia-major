@@ -1,5 +1,5 @@
 import React from 'react';
-import { AudioLines, Disc, SlidersHorizontal, ListMusic, FileAudio, FileText, Radio, Cloud, Puzzle } from 'lucide-react';
+import { AudioLines, Disc, SlidersHorizontal, ListMusic, FileAudio, FileText, Radio, Cloud } from 'lucide-react';
 import { locatePlayingSong } from './app/playing-song-locator/playingSongLocator';
 import { useTranslation } from 'react-i18next';
 import { Album, Artist, SongResult, Theme, PlayerState, ReplayGainMode, ThemeMode, VisualizerMode } from '../types';
@@ -24,7 +24,7 @@ import type { OnlineLyricsState } from '../types';
 import type { AudioQualityPreference } from '../types/onlineMusic';
 import type { ThemeSourceModel } from '../hooks/themeControllerState';
 import { getPlaybackSourceRef } from '../utils/appPlaybackGuards';
-import { canSaveQueueAsLocalPlaylist } from '../utils/queueReorder';
+import { canSaveQueueAsPlaylist } from '../utils/queueReorder';
 import { canDislikeCurrentSong, resolveLikeAvailability } from '../utils/playerLikeAvailability';
 import { usePlayerPanelTabShortcut } from '../hooks/usePlayerPanelTabShortcut';
 import { FOLIUM_PANEL_TAB_PREFIX, FoliumPanelTabBody, useFoliumPanelTabs } from '../mods/folium/registries/playerPanelTabs';
@@ -268,7 +268,7 @@ const UnifiedPanel: React.FC<UnifiedPanelProps> = ({
         tabs.splice(1, 0, { id: 'onlineLyrics' as PanelTab, label: t('localMusic.lyrics'), icon: FileText });
     }
 
-    foliumTabs.forEach((tab) => tabs.push({ id: tab.id, label: tab.label, icon: Puzzle }));
+    foliumTabs.forEach((tab) => tabs.push({ id: tab.id, label: tab.label, icon: tab.icon }));
 
     // A mod tab can vanish while open (mod disabled or reloaded): fall back to the cover tab.
     const currentTabExists = tabs.some((tab) => tab.id === currentTab);
@@ -408,6 +408,7 @@ const UnifiedPanel: React.FC<UnifiedPanelProps> = ({
                         playerState={playerState}
                         modeLabel={fmModeLabel}
                         onOpenModePicker={onOpenFmModePicker}
+                        onOpenLattice={queue.onOpenLattice}
                         onTogglePlay={onTogglePlay}
                         onNextTrack={onNextTrack}
                         onPrevTrack={onPrevTrack}
@@ -441,8 +442,7 @@ const UnifiedPanel: React.FC<UnifiedPanelProps> = ({
                             openScratchpadQueueCanvas();
                             onToggle();
                         }}
-                        // TODO: Define cross-source playlist export before enabling playlist creation for mixed queues.
-                        canSaveLocalPlaylist={canSaveQueueAsLocalPlaylist(currentSong, playQueue)}
+                        canSavePlaylist={canSaveQueueAsPlaylist(currentSong, playQueue)}
                         onSaveCurrentQueueAsPlaylist={onSaveCurrentQueueAsPlaylist}
                         isDaylight={isDaylight}
                     />

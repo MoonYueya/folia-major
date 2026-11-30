@@ -274,6 +274,13 @@ jobs:
             build/mnn
           key: mnn-${{ runner.os }}-${{ hashFiles('build/buildMnnRuntime.mjs', 'native/folia-mnn/**') }}
 
+      # Folium 2.0 (upstream electron-release.yml does the same): the built-in source mods live in sources/<id>/
+      # and are built into dist-mods/ by dev/sources/build.mjs, which build/bundledSources.mjs hands to
+      # electron-builder as resources/builtin-mods. Without this step the installed app carries no sources at all,
+      # and build/bundledSources.mjs refuses to package (it compares dist-mods/ against the selection).
+      - name: Build built-in source mods
+        run: npm run sources:build
+
       # electron-builder keeps its helper binaries (winCodeSign, nsis, nsis-resources, 7za) under
       # %LOCALAPPDATA%\electron-builder\Cache: app-builder-lib/out/util/electronGet.js
       # getCacheDirectory() resolves win32 to path.join(LOCALAPPDATA, "electron-builder", "Cache"),

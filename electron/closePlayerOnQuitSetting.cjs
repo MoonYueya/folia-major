@@ -15,31 +15,31 @@ const CLOSE_PLAYER_ON_QUIT_SETTING_KEY = 'CLOSE_EXTERNAL_PLAYER_ON_QUIT';
 const LEGACY_CLOSE_PLAYER_ON_QUIT_SETTING_KEY = 'close_external_player_on_quit';
 
 /**
- * Carries a value this fork stored under the older lower-case key over to the upper-case one, so the
- * quit's own read (which answers from the upper-case key alone) sees what the listener chose before
- * this key existed. Nothing is carried once the upper-case key holds a value of its own, and nothing
- * is carried when the older key holds nothing either: the switch then keeps the quit's default. The
- * older key is only read, never renamed or deleted. A store that cannot be written still leaves it in
- * place, so the next read tries again.
- *
- * Answers whether a value was carried, which the caller logs.
- */
+    * Carries a value this fork stored under the older lower-case key over to the upper-case one, so the
+    * quit's own read (which answers from the upper-case key alone) sees what the listener chose before
+    * this key existed. Nothing is carried once the upper-case key holds a value of its own, and nothing
+    * is carried when the older key holds nothing either: the switch then keeps the quit's default. The
+    * older key is only read, never renamed or deleted. A store that cannot be written still leaves it in
+    * place, so the next read tries again.
+    *
+    * Answers whether a value was carried, which the caller logs.
+    */
 function carryClosePlayerOnQuitSetting(store, log = console.log) {
-  if (store.has(CLOSE_PLAYER_ON_QUIT_SETTING_KEY)) return false;
-  if (!store.has(LEGACY_CLOSE_PLAYER_ON_QUIT_SETTING_KEY)) return false;
-  const carried = store.get(LEGACY_CLOSE_PLAYER_ON_QUIT_SETTING_KEY) === true;
-  try {
-    store.set(CLOSE_PLAYER_ON_QUIT_SETTING_KEY, carried);
-    log(`[ClosePlayerOnQuit] carried the stored value over to ${CLOSE_PLAYER_ON_QUIT_SETTING_KEY}: ${carried}`);
-    return true;
-  } catch (error) {
-    console.warn('[ClosePlayerOnQuit] could not write the carried value:', error);
-    return false;
-  }
+    if (store.has(CLOSE_PLAYER_ON_QUIT_SETTING_KEY)) return false;
+    if (!store.has(LEGACY_CLOSE_PLAYER_ON_QUIT_SETTING_KEY)) return false;
+    const carried = store.get(LEGACY_CLOSE_PLAYER_ON_QUIT_SETTING_KEY) === true;
+    try {
+        store.set(CLOSE_PLAYER_ON_QUIT_SETTING_KEY, carried);
+        log(`[ClosePlayerOnQuit] carried the stored value over to ${CLOSE_PLAYER_ON_QUIT_SETTING_KEY}: ${carried}`);
+        return true;
+    } catch (error) {
+        console.warn('[ClosePlayerOnQuit] could not write the carried value:', error);
+        return false;
+    }
 }
 
 module.exports = {
-  CLOSE_PLAYER_ON_QUIT_SETTING_KEY,
-  LEGACY_CLOSE_PLAYER_ON_QUIT_SETTING_KEY,
-  carryClosePlayerOnQuitSetting,
+    CLOSE_PLAYER_ON_QUIT_SETTING_KEY,
+    LEGACY_CLOSE_PLAYER_ON_QUIT_SETTING_KEY,
+    carryClosePlayerOnQuitSetting,
 };

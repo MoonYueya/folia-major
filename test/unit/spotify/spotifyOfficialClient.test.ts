@@ -19,13 +19,13 @@ const require = createRequire(import.meta.url);
 const {
     PLAY_STATE_SOURCE, QUEUE_SOURCE, RELEASE_STATE_SOURCE, REPEAT_TRACK_SOURCE, RESTORE_STATE_SOURCE, START_QUEUE_SOURCE, START_WAIT_SOURCE,
     createSpotifyOfficialClient, isAdvertisementItem, repeatModeOf, repeatWordsOf, statusFromMediaSession, statusFromPlayerState,
-} = require('../../../electron/spotify/officialClient.cjs');
-const { createSpotifyApiBridge, SPOTIFY_OPERATIONS } = require('../../../electron/spotify/spotifyApiBridge.cjs');
-const { spotifyError } = require('../../../electron/spotify/errors.cjs');
+} = require('../../../sources/spotify/main/officialClient.cjs');
+const { createSpotifyApiBridge, SPOTIFY_OPERATIONS } = require('../../../sources/spotify/main/spotifyApiBridge.cjs');
+const { spotifyError } = require('../../../sources/spotify/main/errors.cjs');
 
-import { OnlineProviderError } from '@/types/onlineMusic';
 import { onlineFailureOf, stopsPlayback } from '@/services/onlineMusic/failure/onlineFailureCase';
-import { describeSpotifyFailure } from '@/services/onlineMusic/spotify/spotifyFailure';
+import { describeSpotifyFailure } from '../../../sources/spotify/client/spotifyFailure';
+import { connectSpotifyTransport, spotifyError as clientSpotifyError } from '../../../sources/spotify/client/spotifyTransport';
 
 const TRACK = '4uLU6hMCjMI75M1A2tKUQC';
 // A call that cannot reach the page costs three connections: the call itself, the look again with
@@ -164,6 +164,7 @@ let spawnError = false;
 const makeSpawn = () => {
     const spawned: string[] = [];
     const procs: any[] = [];
+    let procPid = 1000;
     const spawnProcess = vi.fn((file: string) => {
         spawned.push(file);
         const proc: any = Object.assign(new EventEmitter(), {
@@ -174,11 +175,20 @@ const makeSpawn = () => {
                     proc.lines.push(line);
                     const command = JSON.parse(line);
                     if (heldOp === command.op) return;
-                    const data = command.op in mediaAnswers ? mediaAnswers[command.op] : true;
-                    queueMicrotask(() => proc.stdout.emit('data', JSON.stringify({ id: command.id, ok: true, data }) + NEWLINE));
+                    const answer: any = command.op in mediaAnswers ? mediaAnswers[command.op] : true;
+                    // An answer the script itself refuses with (`ok:false`) is put here as it is:
+                    // `mediaSession.ps1` answers one line either way.
+                    const reply = answer && typeof answer === 'object' && answer.ok === false
+                        ? { id: command.id, ok: false, error: answer.error }
+                        : { id: command.id, ok: true, data: answer };
+                    queueMicrotask(() => proc.stdout.emit('data', JSON.stringify(reply) + NEWLINE));
                 },
             }),
-            kill: vi.fn(),
+            // Node's own shape: a process that started has a pid and is not killed until it is, and
+            // one whose start failed has neither.
+            pid: spawnError ? undefined : (procPid += 1),
+            killed: false,
+            kill: vi.fn(() => { proc.killed = true; }),
             unref: vi.fn(),
         });
         if (spawnError) queueMicrotask(() => proc.emit('error', new Error('powershell.exe was not found')));
@@ -1606,13 +1616,74 @@ describe('what a call may do to Spotify', () => {
         await app.client.close();
     });
 
-    it('keeps its long wait for a page that never loads', async () => {
+    // 页面一直在加载、始终没说完：这是 app 没能就绪，不是「版本改了、找不到播放器」。前者可以说
+    // 「连不上，再试一次」，后者才该劝人换一种播放方式，所以两者的失败不是同一句话。
+    it('keeps its long wait for a page that never loads, and says the app was not reached', async () => {
         FakeSocket.failuresLeft = FAILED_CONNECTIONS;
         playerNeverFound(() => false);
         const app = makeClient({ running: false, portAnswers: false, appDirectory: makeLauncherDirectory() });
         const startedAt = Date.now();
-        await expect(app.client.launch()).rejects.toMatchObject({ code: 'unavailable', reason: 'player-not-found' });
+        const failure = await app.client.launch().then(() => null, (error: any) => error);
+        expect(failure).toMatchObject({ code: 'network' });
+        expect(failure.reason).toBeUndefined();
         expect(Date.now() - startedAt).toBeGreaterThanOrEqual(20000);
+        await app.client.close();
+    });
+
+    // A wait that is promised to end in eight seconds ends in eight seconds: each round of the wait
+    // is given what is left of it, not the whole of a call's own limit. A page that stops answering
+    // mid-wait must not push the failure a further connection limit out (CONNECT_LIMIT_MS, 4 s).
+    it('spends no more than its wait on a page that stopped answering during it', async () => {
+        FakeSocket.failuresLeft = FAILED_CONNECTIONS;
+        let asked = 0;
+        let loadedAt = 0;
+        handle = expression => {
+            if (expression.includes('window.__foliaPlay')) return { details: 'Error: player-unavailable' };
+            if (expression.includes('document.readyState')) {
+                if (!loadedAt) loadedAt = Date.now();
+                return { value: true };
+            }
+            asked += 1;
+            // The first look says the page has no player; from then on the page answers nothing, as a
+            // CEF that stopped responding does.
+            if (asked > 1) FakeSocket.silent = true;
+            return { value: false };
+        };
+        const app = makeClient({ running: false, portAnswers: false, appDirectory: makeLauncherDirectory() });
+        await expect(app.client.play({ id: TRACK, startMs: 0 })).rejects.toMatchObject({ code: 'unavailable' });
+        // The eight seconds of the player find, counted from the page, and nothing of another
+        // connection's own limit on top of it.
+        expect(loadedAt).toBeGreaterThan(0);
+        expect(Date.now() - loadedAt).toBeLessThan(9200);
+        await app.client.close();
+    });
+
+    // The two ways a start can end without its player are not the same failure, and the log says which
+    // one it was: the app that never came up, and the app whose page loaded and shows no player (a
+    // Spotify whose build changed).
+    it('says in the log which of the two ways the player was not found', async () => {
+        FakeSocket.failuresLeft = FAILED_CONNECTIONS;
+        playerNeverFound(() => true);
+        const app = makeClient({ running: false, portAnswers: false, appDirectory: makeLauncherDirectory() });
+        await expect(app.client.play({ id: TRACK, startMs: 0 })).rejects.toMatchObject({ code: 'unavailable', reason: 'player-not-found' });
+        const said = app.log.mock.calls.map(call => String(call[0])).join('\n');
+        expect(said).toContain('loaded its page and held no player');
+        await app.client.close();
+    });
+
+    // The other way: nothing of the app came up at all, and that is not a build that changed. The
+    // renderer is told the app could not be reached rather than that Spotify changed, so the listener
+    // is not sent to change the way it plays over an app that simply did not start.
+    it('tells a Spotify that never came up apart from one whose player was not found', async () => {
+        FakeSocket.failuresLeft = FAILED_CONNECTIONS;
+        playerNeverFound(() => false);
+        const app = makeClient({ running: false, portAnswers: false, appDirectory: makeLauncherDirectory() });
+        const failure = await app.client.play({ id: TRACK, startMs: 0 }).then(() => null, (error: any) => error);
+        expect(failure).toMatchObject({ code: 'network' });
+        expect(failure.reason).toBeUndefined();
+        const said = app.log.mock.calls.map(call => String(call[0])).join('\n');
+        expect(said).toContain('did not come up');
+        expect(said).not.toContain('held no player');
         await app.client.close();
     });
 
@@ -1674,6 +1745,60 @@ describe('letting the player go', () => {
         await app.client.close();
     });
 
+    // Leaving this way of playing and coming back uses the same object, so what it learned about the
+    // app must not outlive the run it learned it in. A port kept from before is a port that may not
+    // answer now, and a search budget spent before would leave the way back with none.
+    it('forgets the port it found, and searches for it again after the player is let go', async () => {
+        handle = () => ({ value: true });
+        const app = makeClient({ running: true, port: 0, netstat: '', portAnswers: false, listOk: false, appDirectory: makeLauncherDirectory() });
+        // Two searches are a run's whole budget for a session restore.
+        await app.client.statusWithPortSearch();
+        await vi.advanceTimersByTimeAsync(3100);
+        await app.client.statusWithPortSearch();
+        const searches = () => app.runFile.mock.calls.filter(call => String(call[0]).includes('netstat')).length;
+        const spent = searches();
+        expect(spent).toBeGreaterThan(0);
+        // A third one inside the same run finds nothing to spend.
+        await vi.advanceTimersByTimeAsync(3100);
+        await app.client.statusWithPortSearch();
+        expect(searches()).toBe(spent);
+
+        // Let go and taken up again: the way back looks for the port afresh rather than trusting one
+        // found before it left.
+        await app.client.release();
+        await vi.advanceTimersByTimeAsync(3100);
+        await app.client.statusWithPortSearch();
+        expect(searches()).toBeGreaterThan(spent);
+        await app.client.close();
+    });
+
+    // Whether the app can empty its queue is asked by a run's first queue write and kept after, so a
+    // player that says no is not asked on every write. Letting the player go ends that run: the app
+    // taken up again may be another build, and its queue has to be asked about afresh.
+    it('asks the app again about emptying its queue after the player is let go', async () => {
+        // Whether the app can empty its queue is asked by a run's first queue write and kept after, so
+        // a player that says no is not asked on every write. Letting the player go ends that run: the
+        // app taken up again may be another build, so the question is open once more.
+        const app = makeClient({ running: true, portAnswers: true });
+        // A queue that only grows: the question is answered false once and kept for the run.
+        handle = expression => (expression.includes('window.__foliaPlay')
+            ? { value: { cleared: false, canClear: false, written: [], read: [] } }
+            : { value: true });
+        await app.client.queue({ ids: [idOfTrack('b')] });
+        const questions = () => FakeSocket.sockets.flatMap(socket => socket.expressions)
+            .map(expression => /const probed = (null|true|false);/.exec(expression)?.[1])
+            .filter((probed): probed is string => probed !== undefined);
+        expect(questions()).toEqual(['null']);
+        // The answer is kept: the next write of the same run is told what the app said.
+        await app.client.queue({ ids: [idOfTrack('c')] });
+        expect(questions()).toEqual(['null', 'false']);
+        // Let go and taken up again: the question is open once more.
+        await app.client.release();
+        await app.client.queue({ ids: [idOfTrack('d')] });
+        expect(questions()).toEqual(['null', 'false', 'null']);
+        await app.client.close();
+    });
+
     it('lets go of what was never started without failing', async () => {
         const app = makeClient({ running: false, portAnswers: false });
         await expect(app.client.release()).resolves.toBeUndefined();
@@ -1727,6 +1852,46 @@ describe('the DevTools connection', () => {
         // The media session answered instead: the connection was given up, not waited on for ever.
         expect(app.helperSpawns()).toBe(1);
         expect(vi.getTimerCount()).toBe(0);
+        await app.client.close();
+    });
+
+    // A socket whose handshake never finished is still a socket Spotify holds open: a connection given
+    // up has to be closed, or every walk of the page leaves one behind and the app's DevTools
+    // connections fill up until every call fails for the rest of the run.
+    it('closes the socket a connection gave up on, and dispatches nothing more through it', async () => {
+        FakeSocket.silent = true;
+        mediaAnswers.pause = true;
+        const app = makeClient({ running: true, portAnswers: true });
+        let settled = false;
+        const paused = app.client.pause().then((value: unknown) => { settled = true; return value; });
+        for (let attempt = 0; attempt < 20 && !settled; attempt += 1) await vi.runOnlyPendingTimersAsync();
+        await expect(paused).resolves.toBe(true);
+        // Each walk of the page made its own socket, and every one of them was closed again: a socket
+        // left open is a DevTools connection Spotify holds for the rest of the run.
+        expect(FakeSocket.sockets.length).toBeGreaterThan(0);
+        expect(FakeSocket.sockets.filter(socket => !socket.closed)).toEqual([]);
+        // Nothing is still listening on one of them: a late answer cannot reach a caller.
+        for (const socket of FakeSocket.sockets) expect(socket.onmessage).toBeNull();
+        await app.client.close();
+    });
+
+    // A socket that opened just as the limit cut the walk short is a live connection with nothing
+    // behind it: it is closed as well, and the next call opens its own.
+    it('closes a socket that opened after its connection was already given up', async () => {
+        FakeSocket.silent = true;
+        mediaAnswers.pause = true;
+        const app = makeClient({ running: true, portAnswers: true });
+        const paused = app.client.pause();
+        // The first walk is given up while its socket is still silent.
+        for (let attempt = 0; attempt < 3; attempt += 1) await vi.runOnlyPendingTimersAsync();
+        const late: FakeSocket | null = FakeSocket.sockets[0] ?? null;
+        expect(late).not.toBeNull();
+        // Its handshake finishes late: the socket is open and nobody is going to use it.
+        late!.onopen?.();
+        for (let attempt = 0; attempt < 20; attempt += 1) await vi.runOnlyPendingTimersAsync();
+        await expect(paused).resolves.toBe(true);
+        expect(late!.closed).toBe(true);
+        expect(FakeSocket.sockets.filter(socket => !socket.closed)).toEqual([]);
         await app.client.close();
     });
 });
@@ -1797,18 +1962,30 @@ describe('the bridge over the official client', () => {
 });
 
 describe('what the app\'s failures mean for Folia', () => {
+    // A failure the desktop side gave the reason word for, as the transport makes one out of its answer: the reason
+    // rides on the error's `cause` (spotifyTransport's SpotifyReason), which the host keeps when it names the source
+    // on the error, and which only the real transport's owner registers.
+    const failedRequest = (reason: string) => {
+        connectSpotifyTransport({
+            call: async (): Promise<never> => {
+                throw Object.assign(new Error('refused'), { code: 'unavailable' });
+            },
+            error: (code, message, details) => Object.assign(new Error(message), { code, ...details }) as never,
+        });
+        return clientSpotifyError('unavailable', 'x', reason);
+    };
     it('says the player was not found inside the app apart from the app not being installed', () => {
-        expect(describeSpotifyFailure('audio', new OnlineProviderError('unavailable', 'x', 'spotify', 'player-not-found')))
+        expect(describeSpotifyFailure('audio', failedRequest('player-not-found')))
             .toEqual({ case: 'unreachable', playerCause: 'player-not-found' });
-        expect(describeSpotifyFailure('audio', new OnlineProviderError('unavailable', 'x', 'spotify', 'player-not-installed')))
+        expect(describeSpotifyFailure('audio', failedRequest('player-not-installed')))
             .toEqual({ case: 'not-configured', playerCause: 'player-not-installed' });
         // The app not being on this computer is the same answer it always was: a source not set up.
-        expect(describeSpotifyFailure('audio', new OnlineProviderError('unavailable', 'x', 'spotify', 'client-missing')))
+        expect(describeSpotifyFailure('audio', failedRequest('client-missing')))
             .toEqual({ case: 'not-configured' });
     });
 
     it('says the listener has not agreed to close their Spotify, and stops where it is', () => {
-        const said = describeSpotifyFailure('audio', new OnlineProviderError('unavailable', 'x', 'spotify', 'player-restart-consent'));
+        const said = describeSpotifyFailure('audio', failedRequest('player-restart-consent'));
         expect(said).toEqual({ case: 'not-configured', playerCause: 'player-restart-consent' });
         const shown = onlineFailureOf({ operation: 'audio', providerId: 'spotify' }, { detail: said! });
         expect(shown.facts.playerCause).toBe('player-restart-consent');
@@ -1824,9 +2001,11 @@ describe('what the app\'s failures mean for Folia', () => {
 });
 
 describe('closing Spotify at the quit', () => {
-    // main.cjs cannot be imported (requiring it boots the app), so what it hands the bridges is read
-    // from the file itself, the way test/unit/electron/ipcSecurity.test.ts pins its own wiring.
-    const mainCjs = readFileSync(join(import.meta.dirname, '../../../electron/main.cjs'), 'utf8');
+    // The mod's main entry cannot be imported without a host api, so what it hands the bridge is read
+    // from the file itself, the way test/unit/electron/ipcSecurity.test.ts pins its own wiring. The
+    // listener's own switch is the host's (the renderer writes it through `save-settings`), and the
+    // main entry reads it for the bridge.
+    const mainEntry = readFileSync(join(import.meta.dirname, '../../../sources/spotify/main/index.ts'), 'utf8');
 
     it('closes the player at the quit for a listener who never set the switch', async () => {
         const client = {
@@ -1835,12 +2014,11 @@ describe('closing Spotify at the quit', () => {
             seek: vi.fn(async () => true), setVolume: vi.fn(async () => true), status: vi.fn(async () => ({ id: TRACK })),
             available: vi.fn(() => ({ available: true })), closeForQuit: vi.fn(async () => true), close: vi.fn(async () => {}),
         };
-        // The switch is the main process's to read, and a listener who never set it reads as on:
-        // only a stored false turns it off.
-        const site = mainCjs.match(/const closePlayerOnQuit = store\.get\(CLOSE_EXTERNAL_PLAYER_ON_QUIT_SETTING_KEY\)[^;]*;/)?.[0] ?? '';
-        expect(site).not.toBe('');
-        expect(site).toContain('!== false');
-        expect(site).not.toContain('=== true');
+        // The main entry asks the host for the listener's switch (the row is the host's, named for what it
+        // does rather than for one player) and hands the answer to `shutdown` at the quit: it is read there,
+        // not kept, so a row moved while the app runs is followed. A listener who never set it reads as on:
+        // the host answers true unless the store holds an explicit false.
+        expect(mainEntry).toMatch(/bridge\.shutdown\(\{ closePlayerOnQuit: api\.host\.closeExternalPlayerOnQuit \}\)/);
         // And a session held for it is the one that closes the app.
         const bridge = createSpotifyApiBridge({
             store: { get: () => undefined, set: () => {}, delete: () => {} }, safeStorage: {}, fetch: vi.fn(),
@@ -1850,8 +2028,15 @@ describe('closing Spotify at the quit', () => {
         expect(client.closeForQuit).toHaveBeenCalled();
     });
 
-    it('keeps the store key the renderer writes', () => {
-        expect(mainCjs).toContain("const CLOSE_EXTERNAL_PLAYER_ON_QUIT_SETTING_KEY = 'CLOSE_EXTERNAL_PLAYER_ON_QUIT';");
+    it('keeps the store key the renderer writes, and hands its value out as api.host', () => {
+        // The key is the host's own (electron/main.cjs), and the source asks for its value through api.host:
+        // the host reads the same store the renderer's row writes, and answers a source mod at the call.
+        const hostMain = readFileSync(join(import.meta.dirname, '../../../electron/main.cjs'), 'utf8');
+        expect(hostMain).toContain("const CLOSE_EXTERNAL_PLAYER_ON_QUIT_SETTING_KEY = 'CLOSE_EXTERNAL_PLAYER_ON_QUIT';");
+        expect(hostMain).toContain('getCloseExternalPlayerOnQuit: () => store.get(CLOSE_EXTERNAL_PLAYER_ON_QUIT_SETTING_KEY) !== false');
+        const modApi = readFileSync(join(import.meta.dirname, '../../../electron/modSystem/modApi.cjs'), 'utf8');
+        expect(modApi).toContain("Object.defineProperty(hostInfo, 'closeExternalPlayerOnQuit'");
+        expect(mainEntry).toContain('api.host.closeExternalPlayerOnQuit');
     });
 });
 
@@ -2289,6 +2474,142 @@ describe('the media session helper', () => {
         const app = makeClient({ running: true, portAnswers: false, listOk: false });
         await expect(app.client.pause()).resolves.toBe(true);
         expect(app.spawned[0]).toMatch(/System32[\\/]WindowsPowerShell[\\/]v1\.0[\\/]powershell\.exe$/);
+    });
+
+    // A helper that never started is not a process to end: killing it is a call Windows' own tooling
+    // answers with another failure, and that failure was counted as one more bad start.
+    it('does not kill a helper whose start failed, and counts that failure once', async () => {
+        spawnError = true;
+        const app = makeClient({ running: true, portAnswers: false, listOk: false });
+        await expect(app.client.pause()).rejects.toMatchObject({ code: 'unavailable' });
+        await vi.advanceTimersByTimeAsync(10);
+        expect(app.procs).toHaveLength(1);
+        expect(app.procs[0].kill).not.toHaveBeenCalled();
+        // One failed start, one line in the log: the same error is not written again.
+        expect(app.warn.mock.calls.filter(call => String(call[0]).includes('could not be started'))).toHaveLength(1);
+        // And one failure, not two: the first backoff is all it waits out.
+        await vi.advanceTimersByTimeAsync(20000);
+        await expect(app.client.pause()).rejects.toMatchObject({ code: 'unavailable' });
+        expect(app.helperSpawns()).toBe(2);
+        await app.client.close();
+    });
+
+    // A process that is already let go answers nothing, and its own late failure is not a second one:
+    // counting it would push the retry it is already behind further out for no reason.
+    it('does not count a late failure of a helper it already let go', async () => {
+        spawnError = true;
+        const app = makeClient({ running: true, portAnswers: false, listOk: false });
+        await expect(app.client.pause()).rejects.toMatchObject({ code: 'unavailable' });
+        await vi.advanceTimersByTimeAsync(10);
+        // The same process fails again after it was dropped: its input went away with it.
+        app.procs[0].stdin.emit('error', new Error('EPIPE'));
+        app.procs[0].emit('error', new Error('powershell.exe was not found'));
+        await vi.advanceTimersByTimeAsync(10);
+        // The first backoff is still the one it waits out: twenty seconds and the helper is started again.
+        await vi.advanceTimersByTimeAsync(20000);
+        await expect(app.client.pause()).rejects.toMatchObject({ code: 'unavailable' });
+        expect(app.helperSpawns()).toBe(2);
+        await app.client.close();
+    });
+});
+
+// --- the helper that answers "there is no session right now" ----------------------------------
+//
+// The media session script asks WinRT for a session manager once, when it starts, and looks a
+// session up on every command: a Spotify that was closed when Folia started, or one that was
+// restarted, answers `ok:false, error:'no-session'` until the script itself is started again. A
+// run that only rebuilds the helper after a network timeout never leaves that state, and every
+// status read that falls back to the media session fails for the rest of the run.
+describe('the media session helper that finds no session', () => {
+    it('keeps a helper that said once there is no session: that answer is not a broken helper', async () => {
+        // The script was started while Spotify was closed: its first command answers no-session.
+        mediaAnswers.pause = { ok: false, error: 'no-session' };
+        const app = makeClient({ running: true, portAnswers: false, listOk: false });
+        await expect(app.client.pause()).rejects.toMatchObject({ code: 'unavailable' });
+        expect(app.helperSpawns()).toBe(1);
+        // One such answer ends nothing and starts nothing: the helper is kept and asked again.
+        expect(app.procs[0].kill).not.toHaveBeenCalled();
+        await expect(app.client.pause()).rejects.toMatchObject({ code: 'unavailable' });
+        expect(app.helperSpawns()).toBe(1);
+        await app.client.close();
+    });
+
+    it('rebuilds a helper that keeps finding no session, and finds the one started since', async () => {
+        mediaAnswers.pause = { ok: false, error: 'no-session' };
+        const app = makeClient({ running: true, portAnswers: false, listOk: false });
+        // The run of no-session answers that ends the helper: the script re-asks WinRT when it starts.
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+            await expect(app.client.pause()).rejects.toMatchObject({ code: 'unavailable' });
+        }
+        expect(app.procs[0].kill).toHaveBeenCalled();
+        // A restart is not made on the next read: a Spotify that is closed for the run must not cost a
+        // PowerShell per status read. It waits the same backoff a helper that failed does.
+        await expect(app.client.pause()).rejects.toMatchObject({ code: 'unavailable' });
+        expect(app.helperSpawns()).toBe(1);
+        // Past the backoff the script is started again, and that one asks WinRT for the session anew.
+        await vi.advanceTimersByTimeAsync(20000);
+        await expect(app.client.pause()).rejects.toMatchObject({ code: 'unavailable' });
+        expect(app.helperSpawns()).toBe(2);
+        // A Spotify that is there now is found by it.
+        mediaAnswers.pause = true;
+        await expect(app.client.pause()).resolves.toBe(true);
+        await app.client.close();
+    });
+
+    it('does not rebuild the helper for an answer that is about the command, not the session', async () => {
+        // A command the script refused for its own reason is no reason to start the script again: a
+        // helper that answers at all is a helper that works.
+        mediaAnswers.pause = { ok: false, error: 'the session refused the call' };
+        const app = makeClient({ running: true, portAnswers: false, listOk: false });
+        for (let attempt = 0; attempt < 6; attempt += 1) {
+            await expect(app.client.pause()).rejects.toMatchObject({ code: 'unavailable' });
+        }
+        expect(app.helperSpawns()).toBe(1);
+        expect(app.procs[0].kill).not.toHaveBeenCalled();
+        await app.client.close();
+    });
+
+    it('takes an answer after a run of "no session" as the helper working again', async () => {
+        mediaAnswers.pause = { ok: false, error: 'no-session' };
+        const app = makeClient({ running: true, portAnswers: false, listOk: false });
+        await expect(app.client.pause()).rejects.toMatchObject({ code: 'unavailable' });
+        await expect(app.client.pause()).rejects.toMatchObject({ code: 'unavailable' });
+        mediaAnswers.pause = true;
+        await expect(app.client.pause()).resolves.toBe(true);
+        // The run of no-session answers is forgotten: the helper is not ended a few commands later.
+        mediaAnswers.pause = { ok: false, error: 'no-session' };
+        await expect(app.client.pause()).rejects.toMatchObject({ code: 'unavailable' });
+        await vi.advanceTimersByTimeAsync(30000);
+        await expect(app.client.pause()).rejects.toMatchObject({ code: 'unavailable' });
+        expect(app.helperSpawns()).toBe(1);
+        await app.client.close();
+    });
+});
+
+// The script is what knows about sessions, so what it does with a manager that names none is what
+// keeps a Spotify started later reachable at all. Its own ask is read from the file: PowerShell cannot
+// be run here (a test machine may have none, and a PowerShell is never started for a unit test).
+describe('the media session script', () => {
+    const script = readFileSync(join(import.meta.dirname, '../../../sources/spotify/main/scripts/mediaSession.ps1'), 'utf8');
+
+    it('asks for the session manager again when the one it holds names no session', () => {
+        // Taken once, a manager keeps the sessions it knew: a Spotify that was closed when Folia
+        // started, or one restarted since, stays invisible to it for the whole life of the script.
+        expect(script).toContain('function Get-Manager() { Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync())');
+        expect(script).toContain('$manager = Get-Manager\nwhile ($true) {');
+        // A command that finds nothing asks again, once, and is answered from what it found then.
+        expect(script).toContain('try { $manager = Get-Manager } catch { }');
+        // Nothing of ours in either answer is still an answer, and the same word as before.
+        expect(script).toContain("error = 'no-session'");
+    });
+
+    it('answers one line per command, whatever the manager said', () => {
+        // Every path through the loop writes one line: a command that is neither answered nor failed
+        // holds the caller until its own limit runs out.
+        const loop = script.slice(script.indexOf('while ($true) {'));
+        const answers = loop.split('\n').filter(line => line.includes('[Console]::Out.WriteLine'));
+        expect(answers.length).toBeGreaterThanOrEqual(3);
+        for (const line of answers) expect(line).toContain('ConvertTo-Json');
     });
 });
 

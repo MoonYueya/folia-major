@@ -3,22 +3,26 @@ import { AnimatePresence, motion } from 'framer-motion';
 import {
     CalendarPlus,
     Check,
+    Compass,
     DiscAlbum,
     Folder,
     FoldHorizontal,
+    Hash,
     History,
     LayoutGrid,
     ListFilter,
     Library,
+    ListMusic,
     Maximize2,
     MicVocal,
+    Radio,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { BravaisLayer, BravaisSeamTab } from './bravaisLayer';
 import type { BravaisHomeAccount, BravaisHomeEntry, BravaisHomeSection, BravaisHomeShortcut } from './bravaisHomeModels';
 import type { BravaisSeamLevel } from './bravaisSeamLevel';
 import BravaisSeamAccountSwitcher from './BravaisSeamAccountSwitcher';
-import BravaisSeamHomeTools from './BravaisSeamHomeTools';
+import BravaisSeamHomeTools, { homePageLayout } from './BravaisSeamHomeTools';
 import { abbreviateSeamTabLabel, abbreviateSeamTabLabels } from './bravaisSeamTabLabels';
 import { useBravaisSeamTabsFit } from './useBravaisSeamTabsFit';
 import { BravaisSeamFlipText, useBravaisSeamFade } from './BravaisSeamFlip';
@@ -52,6 +56,8 @@ import './bravaisHome.css';
 //   （图标在上、文字竖写），其余只显示图标（aria-label / title 是全名）。激活项的文字与页签同级退让：short 时缩成
 //   一个字。选中态与页签区分：页签是填色的块，二级切换是强调色 + 侧边一道细线。
 // - 工具格固定四格（搜索、设置、队列、「⋯」），其余进「⋯」；书脊上「⋯」先展开缝再开菜单（BravaisSeamHomeTools）。
+//   方案 C（2026-11-13）：工具格上面多一组本页格（目录、导入文件夹、刷新……），按优先级直接成格，并进页签的高度阶梯
+//   （useBravaisSeamTabsFit 的 pageRows）：入口能留时本页一行行让 → 入口进「⋯」→ 本页一行行进「⋯」→ 页签缩成一个字。
 // - 未登录时账户位只是一个「连接在线平台」入口（BravaisSeamAccountSwitcher）；「先搜几首喜欢的歌」那行不再显示。
 // fb4（用户实测）：账户入口（已登录的切换按钮、未登录的「连接在线平台」、书脊上的图标）不在中段了，挪到导航区与
 // 工具格之间、贴着工具格（自然高度，导航区照旧是唯一可伸缩的一段）。平台列表从入口往上弹出、绝对定位盖在导航区上，
@@ -84,14 +90,21 @@ export const BravaisSeamAccountSlot: React.FC<{ account: BravaisHomeAccount; com
     </div>
 );
 
-/** 二级切换的图标（本地四行与 Navidrome 的 section 按 key 取；未知的 key 用 LayoutGrid）。 */
+export const seamTabClassName = (tab: BravaisSeamTab) => `bravais-seam-home-tab${tab.active ? ' is-active' : ''}`;
+
+/** 二级切换的图标（在线组的页、本地四行与 Navidrome 的 section 按 key 取；未知的 key 用 LayoutGrid）。 */
 const SECTION_ICONS: Record<string, React.ComponentType<{ 'aria-hidden'?: boolean }>> = {
+    playlist: ListMusic,
+    radio: Radio,
+    explore: Compass,
     folders: Folder,
     albums: DiscAlbum,
     artists: MicVocal,
     playlists: Library,
     'recently-added': CalendarPlus,
     'recently-played': History,
+    // 首页 Folia 的标签页签（速记簿「时刻」里打的标签）。
+    tags: Hash,
 };
 
 const SectionIcon: React.FC<{ section: BravaisHomeSection }> = ({ section }) => {
@@ -142,7 +155,8 @@ export const HomeSeamSections: React.FC<{
                     role="tab"
                     aria-selected={section.active}
                     aria-label={section.label}
-                    title={section.label}
+                    title={section.title ?? section.label}
+                    disabled={section.disabled}
                     data-bravais-section={section.key}
                     className={`bravais-seam-section${section.active ? ' is-active' : ''}`}
                     onClick={() => onSelect?.(section.key)}
@@ -245,7 +259,7 @@ const HomeSeamHead: React.FC<{
                 {lead}
                 {tabs.length > 0 && (measure ? (
                     <div className="bravais-seam-tabs">
-                        {tabs.map(tab => <span key={tab.key} className="bravais-seam-home-tab">{tab.label}</span>)}
+                        {tabs.map(tab => <span key={tab.key} className={seamTabClassName({ ...tab, active: false })}>{tab.label}</span>)}
                     </div>
                 ) : (
                     <div className={`bravais-seam-tabs${shorts ? ' is-short' : ''}`} role="tablist" aria-label={title} aria-orientation="vertical">
@@ -256,11 +270,11 @@ const HomeSeamHead: React.FC<{
                                 role="tab"
                                 aria-selected={tab.active}
                                 aria-label={shorts ? tab.label : undefined}
-                                title={tab.label}
+                                title={tab.title ?? tab.label}
                                 disabled={tab.disabled}
                                 data-bravais-tab={tab.key}
                                 data-bravais-tab-short={shorts ? 'true' : undefined}
-                                className={`bravais-seam-home-tab${tab.active ? ' is-active' : ''}`}
+                                className={seamTabClassName(tab)}
                                 onClick={() => onSelectTab?.(tab.key)}
                             >
                                 {shorts ? shorts[index] : tab.label}
@@ -299,8 +313,10 @@ const BravaisSeamHome: React.FC<{
     const fullSlotRef = useRef<HTMLDivElement>(null);
     const jumpsRef = useRef<HTMLDivElement>(null);
     const jumpsMeasureRef = useRef<HTMLDivElement>(null);
+    const pageLayout = home ? homePageLayout(home, compact) : { cells: 0, columns: 1 };
     const fit = useBravaisSeamTabsFit({
         navRef, headRef, middleRef, bodyRef, slotRef, titledHeadRef, bareHeadRef, fullSlotRef, jumpsRef, jumpsMeasureRef,
+        pageCells: pageLayout.cells, pageColumns: pageLayout.columns,
     });
     const { level, overflowing } = fit;
     const short = level === 'short';
@@ -404,7 +420,7 @@ const BravaisSeamHome: React.FC<{
             {home && (
                 <BravaisSeamHomeTools home={home} compact={compact} onExpand={expand}
                     menuShortcuts={shortcuts && !shortcutsInColumn ? shortcuts : null} onOpenShortcut={openShortcut}
-                    menuEntries={entries && !shortcutsInColumn ? entries : null} />
+                    menuEntries={entries && !shortcutsInColumn ? entries : null} pageLimit={fit.pageRows * pageLayout.columns} />
             )}
             {compact && (
                 <button type="button" className="bravais-seam-icon" data-bravais-seam-action="expand" onClick={expand}

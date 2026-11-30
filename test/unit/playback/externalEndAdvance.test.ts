@@ -83,7 +83,19 @@ vi.mock('@/stores/useAudioSettingsStore', () => {
     const store = (selector?: (state: unknown) => unknown) => (selector ? selector(read()) : read());
     return { useAudioSettingsStore: Object.assign(store, { getState: read, subscribe: () => () => {} }) };
 });
-vi.mock('@/stores/useStatusMessageStore', () => ({ setStatusMessage: vi.fn() }));
+// The queue controller begins, settles and cancels loaders around these plays: the store is a
+// stand-in of the same shape, so the play path finds every function it uses and none of them show.
+vi.mock('@/stores/useStatusMessageStore', () => ({
+    setStatusMessage: vi.fn(),
+    STATUS_LOADING_DELAY_MS: 300,
+    beginStatusLoading: vi.fn(() => ({ type: 'info', activity: 'loading', activityId: 1, text: 'x', persistent: true })),
+    completeStatusLoading: vi.fn(),
+    failStatusLoading: vi.fn(),
+    cancelStatusLoading: vi.fn(),
+    reviseStatusLoading: vi.fn(),
+    withStatusLoadingResult: vi.fn((message) => message),
+    useStatusMessageStore: Object.assign(vi.fn(), { getState: () => ({ message: null }), setState: vi.fn(), subscribe: vi.fn(() => () => {}) }),
+}));
 vi.mock('@/services/onlineMusic/failure/onlineFailureCase', () => ({
     onlineFailureOf: () => ({}),
     offersRetry: () => false,
@@ -204,6 +216,8 @@ describe('播放器自己放到一首的结尾时', () => {
 
         expect(env.next).toHaveBeenCalledTimes(1);
         expect(env.next).toHaveBeenCalledWith(expect.objectContaining({ replayCurrent: true }));
+        // A replay is not the queue playing out: it may not count as an end of the queue.
+        expect(env.next.mock.calls[0][0]).not.toHaveProperty('playedToEnd');
     });
 
     it('别的循环模式下照常切下一首，不带重播', () => {
@@ -213,7 +227,7 @@ describe('播放器自己放到一首的结尾时', () => {
 
         expect(env.next).toHaveBeenCalledTimes(1);
         expect(env.next.mock.calls[0][0]).not.toHaveProperty('replayCurrent');
-        expect(env.next).toHaveBeenCalledWith(expect.objectContaining({ autoAdvance: true }));
+        expect(env.next).toHaveBeenCalledWith(expect.objectContaining({ autoAdvance: true, playedToEnd: true }));
     });
 
     it('私人 FM 里不走单曲循环：队列到头就停，不重播', () => {
@@ -231,6 +245,8 @@ describe('播放器自己放到一首的结尾时', () => {
         fire({ type: 'ended', skipped: 'next' });
 
         expect(env.next.mock.calls[0][0]).not.toHaveProperty('replayCurrent');
+        // A step of its own is no end of the queue, however far it is from the song that ended.
+        expect(env.next.mock.calls[0][0]).not.toHaveProperty('playedToEnd');
     });
 
     it('这一首没响过就报放完，不重播，照常往前走', () => {
@@ -251,7 +267,7 @@ describe('播放器自己放到一首的结尾时', () => {
         expect(env.next).not.toHaveBeenCalled();
         expect(env.prev).toHaveBeenCalledTimes(1);
         // 队首没有更早的歌时才从头放这一首，这里照旧交给上一首那条路。
-        expect(env.prev).toHaveBeenCalledWith({ replayCurrentAtStart: true });
+        expect(env.prev).toHaveBeenCalledWith();
     });
 
     it('这一首真放过才重播', () => {

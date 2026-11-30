@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SongResult } from '@/types';
-import type { ExternalPlaybackTraits, ExternalTrackRepeatAnswer, ProviderExternalPlaybackStatus } from '@/types/onlineMusic';
+import type { ProviderExternalPlaybackStatus, ExternalPlaybackTraits, ExternalTrackRepeatAnswer } from '@/types/onlineMusic';
 
 // test/unit/onlineMusic/externalPlayback.test.ts
 // What a start costs the interface: it hands the play path back as soon as the session and the route
@@ -14,11 +14,15 @@ import type { ExternalPlaybackTraits, ExternalTrackRepeatAnswer, ProviderExterna
 // lands nowhere. The last block pins the limits the Spotify transport puts on the app's own status,
 // level and queue calls, which is what makes a wedged page fail instead of holding the queue.
 
+const { connectSpotifyTransport } = await import('../../../sources/spotify/client/spotifyTransport');
+
 const omniMock = vi.hoisted(() => {
     /** What a way of playing that declared nothing about its moves answers (`omni.externalPlaybackTraits`). */
     const NONE_DECLARED = {
         capturesSystemAudio: false, startsWithoutWaiting: false, backsOffStatusPolls: false, holdsMediaKeysWhilePlaying: false,
-        seekLimitMs: null as number | null, loopsTrackNatively: false, followsPlayerChanges: false,
+        seekLimitMs: null as number | null,
+        loopsTrackNatively: false,
+        followsPlayerChanges: false,
     };
     return {
         NONE_DECLARED,
@@ -30,6 +34,7 @@ const omniMock = vi.hoisted(() => {
         resumeExternalPlayback: vi.fn(async () => {}),
         seekExternalPlayback: vi.fn(async () => {}),
         setExternalPlaybackVolume: vi.fn(async () => {}),
+        setExternalPlaybackRepeatOne: vi.fn<(song: unknown, enabled: boolean) => Promise<void>>(async () => {}),
         setExternalTrackRepeat: vi.fn(async (): Promise<ExternalTrackRepeatAnswer | null | undefined> => undefined),
         getExternalPlaybackStatus: vi.fn(async (): Promise<ProviderExternalPlaybackStatus> => ({
             mediaId: '123', isPlaying: true, positionMs: 5000, durationMs: 200000, ended: false,
@@ -107,7 +112,9 @@ describe('a player taken over, before the listener picks a song of their own', (
         omniMock.prepareExternalPlaybackQueue.mockClear();
         omniMock.setExternalPlaybackVolume.mockReset().mockResolvedValue(undefined);
         omniMock.pauseExternalPlayback.mockReset().mockResolvedValue(undefined);
-        useAudioSettingsStore.setState({ volume: 1, isMuted: false });
+        // The loop mode is part of what a start follows (`loopsCurrentTrack`), and a case that left
+        // repeat one on would hand it to the next one: an end there would replay instead of being said.
+        useAudioSettingsStore.setState({ volume: 1, isMuted: false, loopMode: 'off' });
     });
 
     afterEach(() => {
@@ -215,6 +222,27 @@ describe('a player taken over, before the listener picks a song of their own', (
         engine.stopExternalPlayback('the listener left this way of playing');
         expect(engine.isExternalTakeoverPending()).toBe(false);
     });
+
+    it('leaves the song the listener was sounding in the player alone where the route is left', async () => {
+        // The player was following the listener's own song, not one of Folia's: another song started in
+        // this window - of another platform, or a local one - is no reason to stop it there.
+        await engine.adoptExternalPlayback(song);
+        engine.stopExternalPlayback('another song started');
+
+        expect(engine.getExternalSong()).toBeNull();
+        expect(omniMock.pauseExternalPlayback).not.toHaveBeenCalled();
+    });
+
+    it('stops a song Folia started itself where the route is left, as it always did', async () => {
+        const start = engine.startExternalPlayback(song, 0);
+        engine.announceExternalPlayback();
+        await start.seeded;
+        omniMock.pauseExternalPlayback.mockClear();
+
+        engine.stopExternalPlayback('another song started');
+
+        expect(omniMock.pauseExternalPlayback).toHaveBeenCalledWith(song);
+    });
 });
 
 describe('a start that runs on after the interface', () => {
@@ -237,7 +265,9 @@ describe('a start that runs on after the interface', () => {
         omniMock.getExternalPlaybackStatus.mockReset().mockResolvedValue(status());
         omniMock.isExternalPlaybackStatusForSong.mockReset().mockReturnValue(true);
         omniMock.setExternalTrackRepeat.mockReset().mockResolvedValue(undefined);
-        useAudioSettingsStore.setState({ volume: 1, isMuted: false });
+        // The loop mode is part of what a start follows (`loopsCurrentTrack`), and a case that left
+        // repeat one on would hand it to the next one: an end there would replay instead of being said.
+        useAudioSettingsStore.setState({ volume: 1, isMuted: false, loopMode: 'off' });
     });
 
     afterEach(() => {
@@ -726,7 +756,7 @@ describe('a start that runs on after the interface', () => {
         omniMock.playSongExternally.mockClear();
         omniMock.externalPlaybackTraits.mockReturnValue({
             capturesSystemAudio: true, startsWithoutWaiting: true, backsOffStatusPolls: true, holdsMediaKeysWhilePlaying: true,
-            seekLimitMs: 8000, loopsTrackNatively: false, followsPlayerChanges: true,
+            seekLimitMs: null, loopsTrackNatively: false, followsPlayerChanges: false,
         });
         useAudioSettingsStore.setState({ loopMode: 'one' });
         const start = engine.startExternalPlayback(song, 0);
@@ -1847,15 +1877,20 @@ describe('the limits the Spotify transport puts on the app own calls', () => {
         delete (window as unknown as { electron?: unknown }).electron;
     });
 
+    // What the client entry hands the transport: one call into the main entry, and the host's own error maker.
     const bridge = (answer: (operation: string) => Promise<unknown>) => {
-        const spotifyRequest = vi.fn(answer);
-        (window as unknown as { electron?: unknown }).electron = { spotifyRequest };
-        return spotifyRequest;
+        const call = vi.fn(answer);
+        connectSpotifyTransport({
+            // One call into the main entry: the operation, then its parameters.
+            call: <T,>(_name: string, ...args: unknown[]) => (call as (...a: unknown[]) => Promise<T>)(args[0], args[1]),
+            error: (code, message) => Object.assign(new Error(message), { code }) as never,
+        });
+        return call;
     };
 
     it('fails a status read the app never answers, and says so once', async () => {
         vi.useFakeTimers();
-        const { requestSpotify } = await import('@/services/onlineMusic/spotify/spotifyTransport');
+        const { requestSpotify } = await import('../../../sources/spotify/client/spotifyTransport');
         bridge(() => new Promise(() => {}));
         const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
@@ -1879,7 +1914,7 @@ describe('the limits the Spotify transport puts on the app own calls', () => {
 
     it('fails a repeat write the app never answers, so repeat one is not held by a wedged page', async () => {
         vi.useFakeTimers();
-        const { requestSpotify } = await import('@/services/onlineMusic/spotify/spotifyTransport');
+        const { requestSpotify } = await import('../../../sources/spotify/client/spotifyTransport');
         bridge(() => new Promise(() => {}));
         const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
@@ -1899,7 +1934,7 @@ describe('the limits the Spotify transport puts on the app own calls', () => {
 
     it('gives a queue write the longer limit the app needs for it', async () => {
         vi.useFakeTimers();
-        const { requestSpotify } = await import('@/services/onlineMusic/spotify/spotifyTransport');
+        const { requestSpotify } = await import('../../../sources/spotify/client/spotifyTransport');
         bridge(() => new Promise(() => {}));
         vi.spyOn(console, 'warn').mockImplementation(() => {});
 
@@ -1916,7 +1951,7 @@ describe('the limits the Spotify transport puts on the app own calls', () => {
 
     it('leaves the call the app loads a song on to the limit the main process already keeps', async () => {
         vi.useFakeTimers();
-        const { requestSpotify } = await import('@/services/onlineMusic/spotify/spotifyTransport');
+        const { requestSpotify } = await import('../../../sources/spotify/client/spotifyTransport');
         const spotifyRequest = bridge(() => new Promise(() => {}));
         vi.spyOn(console, 'warn').mockImplementation(() => {});
 

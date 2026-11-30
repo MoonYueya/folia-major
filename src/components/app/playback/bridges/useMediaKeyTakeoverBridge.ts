@@ -1,5 +1,4 @@
 import { useEffect, useRef } from 'react';
-import { PlayerState } from '../../../../types';
 import type { SongResult } from '../../../../types';
 import type { PlaybackNavigationOptions } from '../../../../types/appPlayback';
 import { getExternalSong, subscribeExternalPlayback } from '../../../../services/onlineMusic/externalPlayback';
@@ -12,12 +11,12 @@ import type { TransportButtonAction } from './useTransportCommandRefs';
 // src/components/app/playback/bridges/useMediaKeyTakeoverBridge.ts
 // The system media keys while Folia holds them: whether to hold them at all, and what one press runs.
 // Holding is the only way to keep a press: a key Folia lets go goes to the other program's own media
-// session (electron/mediaKeys.cjs; why that session outlasts the song is in
-// docs/spotify-official-client.md). Who may ask for them is the provider's own declaration, answered
-// through omni: Folia knows only that some player asks, never which one. Held, a press runs Folia's own
-// transport and queue on whatever route the song on screen sounds: that program's player, this app's
-// decks, or mpv. Where no provider declares them, nothing is held and the app's own media session
-// behaves exactly as it did before this route existed.
+// session, which is why that session lives on between songs - measured, and written up in the notes of
+// the source mod that declares one (electron/mediaKeys.cjs holds and releases the keys). Who may ask
+// for them is the provider's own declaration, answered through omni: Folia knows only that some player
+// asks, never which one. Held, a press runs Folia's own transport and queue on whatever route the song
+// on screen sounds: that program's player, this app's decks, or mpv. Where no provider declares them,
+// nothing is held and the app's own media session behaves exactly as it did before this route existed.
 
 type PlaySong = (
     song: SongResult,
@@ -65,12 +64,15 @@ export const shouldHoldMediaKeys = (facts: MediaKeyHoldFacts): boolean => (
 
 /**
  * Whether the queue has played itself out: the last song ended with no next one, which is what
- * stopAtQueueEnd leaves (usePlaybackQueueController) - idle, with the song and the queue still there
- * for the listener to see. A step of the queue keeps its state from this moment on.
+ * stopAtQueueEnd leaves (usePlaybackQueueController) - it says so itself, with the song and the queue
+ * still there for the listener to see.
+ *
+ * The flag rather than `playerState`: a pause is PAUSED and the end of a list in an external player
+ * is written the same way, so reading the transport state made "the queue played out, then the
+ * listener paused" tell apart from "the listener paused in the middle of a list" by nothing at all -
+ * and a press there went to a transport with nowhere to go instead of starting the list again.
  */
-export const isQueuePlayedOut = (state: { playerState: PlayerState; currentSong: SongResult | null; playQueue: SongResult[] }): boolean => (
-    state.playerState === PlayerState.IDLE && state.currentSong !== null && state.playQueue.length > 0
-);
+export const isQueuePlayedOut = (state: { queuePlayedOut?: boolean }): boolean => state.queuePlayedOut === true;
 
 /** What one press runs: the ordinary transport, or one of the two presses at the end of a list. */
 export type MediaKeyActionPlan = 'transport' | 'restart-list' | 'replay-last';
@@ -208,14 +210,15 @@ export function useMediaKeyTakeoverBridge({ runTransportAction, playSong }: UseM
             });
         };
 
-        const stopListening = onExternalMediaKey(action => {
+        const stopListening = onExternalMediaKey(press => {
             // The app's own media session may receive the same press (useMediaSessionBridge): the two
-            // paths share this record, so the press runs once.
-            if (!mediaKeyPressGate.claim(action)) {
+            // paths share this record, so that one press runs once. Its number is what says so - two
+            // presses of the listener's own carry two numbers, however fast they come.
+            if (!mediaKeyPressGate.claim(press.action, press.pressId)) {
                 console.info('[MediaKeys] the same press arrived twice; only the first one runs');
                 return;
             }
-            runPress(action);
+            runPress(press.action);
         });
 
         // Sent whatever it is at the mount: the main process may hold what a window before this one

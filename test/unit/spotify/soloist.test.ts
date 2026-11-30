@@ -5,15 +5,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-// test/unit/spotify/soloist.test.ts — Spotify Soloist in the main process (electron/spotify/soloist.cjs)
+// test/unit/spotify/soloist.test.ts — Spotify Soloist in the main process (sources/spotify/main/soloist.cjs)
 // and the reading of its build (soloistBuild.cjs). The program is a stand-in: `spawn` starts a real
 // WebSocket server on loopback, writes its port where Soloist writes it, and answers the way the
 // documented control API does. The tests then drive it as the program would.
 
 const require = createRequire(import.meta.url);
 const { WebSocketServer } = require('ws');
-const { createSoloist } = require('../../../electron/spotify/soloist.cjs');
-const { describeBuild, createSoloistBuildReader, DAY_MS } = require('../../../electron/spotify/soloistBuild.cjs');
+const { createSoloist } = require('../../../sources/spotify/main/soloist.cjs');
+const { describeBuild, createSoloistBuildReader, DAY_MS } = require('../../../sources/spotify/main/soloistBuild.cjs');
 
 const URI = 'spotify:track:4cOdK2wGLETKBW3PvgPWqT';
 const OTHER = 'spotify:track:7qiZfU4dY1lWllzX7mPBI3';
@@ -100,6 +100,7 @@ const setup = ({
     const store = memoryStore({ SPOTIFY_SOLOIST_V1: { executable, sealedKey: sealed ? Buffer.from(`sealed:${KEY}`).toString('base64') : null } });
     const fake = program({ paired, exitAtOnce, pairAfterMs, stderr });
     const logs: string[] = [];
+    const actives: boolean[] = [];
     const soloist = createSoloist({
         store,
         safeStorage: keychain(available),
@@ -112,9 +113,10 @@ const setup = ({
         log: (line: string) => logs.push(line),
         warn: (line: string) => logs.push(line),
         onProcessExit: (stop: () => void) => { exitStops.push(stop); },
+        onActiveChanged: (active: boolean) => { actives.push(active); },
         signInWaitMs: 400,
     });
-    return { soloist, store, ...fake, logs, data, exitStops };
+    return { soloist, store, ...fake, logs, data, exitStops, actives };
 };
 // What each Soloist made in a test would stop when the process ends.
 const exitStops: Array<() => void> = [];
@@ -258,6 +260,71 @@ describe('soloist', () => {
             ['set_repeat_track', undefined], ['set_repeat_context', undefined], ['play', URI], ['seek', 50_000], ['pause', undefined], ['play', undefined],
         ]);
         expect(soloist.status()).toMatchObject({ uri: URI, ended: false });
+        await soloist.shutdown();
+    });
+
+    it('takes a wrap the program makes while buffering, its repeat on, as going round', async () => {
+        const { soloist, spawned } = setup();
+        soloist.setRepeatOne(true);
+        const run = await playing(soloist, spawned, { durationMs: 200_000 });
+        run.send({ type: 'options_changed', options: { repeat: 'track' } });
+        run.send({ type: 'position_sync', position: { position_ms: 199_000, timestamp_ms: Date.now(), speed: 1 } });
+        await settle();
+        // As the real program did (2026-11-11): back at the start, buffering, then playing.
+        run.send({ type: 'playback_state', status: 'buffering', item: { uri: URI, duration_ms: 200_000 }, position: { position_ms: 0, timestamp_ms: Date.now(), speed: 0 }, options: { repeat: 'track' } });
+        await settle();
+        expect(soloist.status()).toMatchObject({ uri: URI, status: 'buffering', ended: false });
+        run.send({ type: 'playback_changed', status: 'playing' });
+        await settle();
+        expect(soloist.status()).toMatchObject({ uri: URI, status: 'playing', ended: false });
+        expect(run.commands.some((command: any) => command.command === 'pause')).toBe(false);
+        await soloist.shutdown();
+    });
+
+    it('repeats the track by itself under single repeat, and a wrap is not its end', async () => {
+        const { soloist, spawned, spawn } = setup();
+        // Kept while nothing runs; the program is not started for it.
+        soloist.setRepeatOne(true);
+        expect(spawn).not.toHaveBeenCalled();
+        const run = await playing(soloist, spawned, { durationMs: 200_000 });
+        expect(run.commands.slice(0, 3)).toEqual([
+            expect.objectContaining({ command: 'set_repeat_track', enabled: true }),
+            expect.objectContaining({ command: 'set_repeat_context', enabled: false }),
+            expect.objectContaining({ command: 'play', uri: URI }),
+        ]);
+        run.send({ type: 'position_sync', position: { position_ms: 199_000, timestamp_ms: Date.now(), speed: 1 } });
+        await settle();
+        run.send({ type: 'position_sync', position: { position_ms: 300, timestamp_ms: Date.now(), speed: 1 } });
+        await settle();
+        const status = soloist.status();
+        expect(status).toMatchObject({ uri: URI, status: 'playing', ended: false });
+        expect(status.positionMs).toBeLessThan(2000);
+        expect(run.commands.some((command: any) => command.command === 'pause')).toBe(false);
+
+        // Turned off mid-track: said at once, and the next wrap is an end again.
+        soloist.setRepeatOne(false);
+        await settle();
+        expect(run.commands.at(-1)).toMatchObject({ command: 'set_repeat_track', enabled: false });
+        run.send({ type: 'position_sync', position: { position_ms: 199_000, timestamp_ms: Date.now(), speed: 1 } });
+        await settle();
+        run.send({ type: 'position_sync', position: { position_ms: 300, timestamp_ms: Date.now(), speed: 1 } });
+        await settle();
+        expect(soloist.status()).toMatchObject({ uri: URI, ended: true });
+        await soloist.shutdown();
+    });
+
+    it('ends the track when a single repeat did not take and the program went back to its start and stopped', async () => {
+        const { soloist, spawned } = setup();
+        soloist.setRepeatOne(true);
+        const run = await playing(soloist, spawned, { durationMs: 200_000 });
+        // The repeat sent with nothing loaded may be refused: it is said again once the track plays.
+        await settle();
+        expect(run.commands.filter((command: any) => command.command === 'set_repeat_track' && command.enabled === true)).toHaveLength(2);
+        run.send({ type: 'position_sync', position: { position_ms: 199_000, timestamp_ms: Date.now(), speed: 1 } });
+        await settle();
+        run.send({ type: 'playback_state', status: 'paused', item: { uri: URI, duration_ms: 200_000 }, position: { position_ms: 0, timestamp_ms: Date.now(), speed: 0 }, options: { repeat: 'off' } });
+        await settle();
+        expect(soloist.status()).toMatchObject({ uri: URI, ended: true });
         await soloist.shutdown();
     });
 
@@ -497,6 +564,36 @@ describe('soloist', () => {
         await first.soloist.shutdown();
     });
 
+    // The source turned off while a start was taking over a program an earlier run left: the program
+    // and the socket are not kept by a start that ends after the shutdown.
+    it('stops a program it was taking over when it is shut down meanwhile', async () => {
+        const first = setup();
+        await playing(first.soloist, first.spawned);
+        const dataDir = path.join(first.data, 'data');
+        let alive = true;
+        const killPid = vi.fn<(pid: number) => void>(() => { alive = false; });
+        let reaching = false;
+        const again = createSoloist({
+            store: first.store, safeStorage: keychain(),
+            dataDirectory: () => { reaching = true; return dataDir; },
+            cacheDirectory: () => path.join(first.data, 'cache'),
+            chooseFile: async () => null, spawn: vi.fn(), readBuild: async () => VALID_BUILD, log: () => { }, warn: () => { },
+            onProcessExit: () => { }, isAlive: () => alive, killPid,
+        });
+        const connected = () => servers.reduce((total, server) => total + server.clients.size, 0);
+        const before = connected();
+        const going = again.restart().catch((error: any) => error);
+        for (let tries = 0; tries < 1000 && !reaching; tries += 1) await Promise.resolve();
+        expect(reaching).toBe(true);
+        await again.shutdown();
+        expect(await going).toMatchObject({ reason: 'soloist-gone' });
+        expect(killPid).toHaveBeenCalledWith(4321);
+        await expect(again.state({ start: false })).resolves.toMatchObject({ running: false });
+        await settle();
+        expect(connected()).toBe(before);
+        await first.soloist.shutdown();
+    });
+
     it('stops what it started when the process ends without quitting', async () => {
         const { soloist, spawned, exitStops: stops } = setup();
         await playing(soloist, spawned);
@@ -514,6 +611,16 @@ describe('soloist', () => {
         expect(Date.now() - quitAt).toBeLessThan(1000);
         expect(spawned[0].proc.kill).toHaveBeenCalled();
         await starting;
+    });
+
+    // The source mod's main entry holds a quit while the program is about (sources/spotify/main/index.ts).
+    it('tells when the program begins and stops being about', async () => {
+        const { soloist, spawned, actives } = setup();
+        expect(actives).toEqual([]);
+        await playing(soloist, spawned);
+        expect(actives).toEqual([true]);
+        await soloist.shutdown();
+        expect(actives).toEqual([true, false]);
     });
 
     it('stops the program when the app quits', async () => {

@@ -12,9 +12,27 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // Mounting the bridge asks the desktop side whether this way of playing (Soloist / the official
 // client) wants the keys, so this gives it an answer it can use.
-vi.mock('@/services/onlineMusic/spotify/spotifyTransport', () => ({
-    requestSpotify: vi.fn(async () => ({ available: true })),
+const request = vi.hoisted(() => vi.fn(async (): Promise<unknown> => ({ available: true })));
+const errors = vi.hoisted(() => ({
+    // A source's error as folium.sources.error makes it: its code, its sentence, and the desktop side's own word
+    // where it has one, riding on it as its cause.
+    spotifyError: (code: string, message: string, reason?: string) => {
+        const error = Object.assign(new Error(message), { code });
+        if (reason) Object.defineProperty(error, 'cause', { value: { reason }, enumerable: false });
+        return error;
+    },
+    spotifyCodeOf: (error: unknown) => (error instanceof Error && typeof (error as unknown as { code?: unknown }).code === 'string'
+        ? { code: String((error as unknown as { code: unknown }).code), message: error.message } : null),
+    spotifyReasonOf: (error: unknown) => {
+        const cause = error instanceof Error ? (error as { cause?: unknown }).cause : undefined;
+        return typeof cause === 'object' && cause !== null && typeof (cause as { reason?: unknown }).reason === 'string'
+            ? String((cause as { reason: unknown }).reason) : null;
+    },
+}));
+vi.mock('../../../sources/spotify/client/spotifyTransport', () => ({
+    requestSpotify: request,
     getSpotifyTransportAvailability: () => ({ configured: true }),
+    ...errors,
 }));
 
 const { useMediaSessionBridge } = await import('@/hooks/useMediaSessionBridge');
@@ -28,14 +46,19 @@ type ActionHandler = (details?: unknown) => void | Promise<void>;
 /** The handlers the media session has attached, by action name. */
 const handlers = new Map<string, ActionHandler>();
 
-const runTransportAction = vi.fn(() => {});
+const runTransportAction = vi.fn<(action?: string) => void>(() => {});
 const playSong = vi.fn(async () => {});
 const play = vi.fn(async () => {});
 const pause = vi.fn(() => {});
 const previous = vi.fn(() => {});
 const next = vi.fn(async () => {});
 
-let deliverKey: ((action: string) => void) | null = null;
+/** The press as the main process hands it over: the action, and the number it gave that press. */
+type DeliveredPress = { action: string; pressId: number };
+let deliverKey: ((press: DeliveredPress) => void) | null = null;
+/** Numbers every press delivered here the way electron/mediaKeys.cjs numbers them. */
+let nextPressId = 0;
+const pressOf = (action: string): DeliveredPress => ({ action, pressId: ++nextPressId });
 const setExternalMediaKeys = vi.fn(async (enabled: boolean) => ({ enabled, held: enabled ? ['MediaPlayPause'] : [] }));
 
 let root: Root | null = null;
@@ -65,7 +88,7 @@ const installElectron = () => {
     setExternalMediaKeys.mockClear();
     (window as unknown as { electron?: unknown }).electron = {
         setExternalMediaKeys,
-        onExternalMediaKey: (callback: (action: string) => void) => {
+        onExternalMediaKey: (callback: (press: DeliveredPress) => void) => {
             deliverKey = callback;
             return () => { deliverKey = null; };
         },
@@ -158,9 +181,11 @@ describe('the media session handlers', () => {
 describe('one press reaching both paths', () => {
     it('runs the shortcut press and drops the media session copy of it', async () => {
         renderBothPaths();
-        await act(async () => { deliverKey!('play-pause'); });
+        await act(async () => { deliverKey!(pressOf('play-pause')); });
         expect(runTransportAction).toHaveBeenCalledWith('play-pause');
 
+        // The same physical key, heard here too: that path has no number of its own, and it is inside
+        // the window of the press the shortcut just ran.
         await act(async () => { await handlers.get('play')!(); });
         expect(play).not.toHaveBeenCalled();
     });
@@ -170,8 +195,17 @@ describe('one press reaching both paths', () => {
         await act(async () => { await handlers.get('nexttrack')!(); });
         expect(next).toHaveBeenCalledTimes(1);
 
-        await act(async () => { deliverKey!('next'); });
+        // Same physical key: the shortcut's copy is numbered, and it is the press the session ran.
+        await act(async () => { deliverKey!(pressOf('next')); });
         expect(runTransportAction).not.toHaveBeenCalled();
+    });
+
+    it('runs two presses of the listener\'s own, however quickly they follow each other', async () => {
+        renderBothPaths();
+        // A double tap of "next", a few milliseconds apart: two physical keys, numbered apart.
+        await act(async () => { deliverKey!(pressOf('next')); });
+        await act(async () => { deliverKey!(pressOf('next')); });
+        expect(runTransportAction.mock.calls.map(call => call[0])).toEqual(['next', 'next']);
     });
 });
 

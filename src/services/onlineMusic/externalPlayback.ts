@@ -1,16 +1,16 @@
 import type { ExternalPlaybackTraits, ProviderExternalPlaybackStatus } from '../../types/onlineMusic';
 import type { SongResult } from '../../types';
 import { PlayerState } from '../../types';
-import { usePlaybackStore, readShuffleRound, setAudioSrc, setDuration, setPlaybackRoute, setPlayerState } from '../../stores/usePlaybackStore';
+import { usePlaybackStore, setAudioSrc, setDuration, setPlaybackRoute, setPlayerState } from '../../stores/usePlaybackStore';
 import { getOnlineProviderIdForSong, getPlaybackSongKey } from '../../utils/appPlaybackGuards';
 import { createExternalClock } from './externalClock';
 import { setExternalRouteMedia } from '../hifi/hifiMediaShim';
 import { leaveHifiRoute } from '../hifi/hifiRouteGuard';
 import { MediaShim } from '../mediaShim';
 import { omni } from './omni';
+import { subscribeOnlineMusicProviderRegistry } from './providerRegistry';
 import { externalQueueSuccessors } from './externalQueue';
 import { useAudioSettingsStore } from '../../stores/useAudioSettingsStore';
-import { startFrameProbe } from '../debug/frameProbe';
 
 // src/services/onlineMusic/externalPlayback.ts
 // The playback route for a provider whose audio plays in a player of its own outside this app
@@ -30,16 +30,14 @@ const STATUS_RETRY_INTERVAL_MS = 2000;
 const STATUS_RETRY_MAX_INTERVAL_MS = 10000;
 /** How far a position answer may be extrapolated, as `hifiClock` does. */
 const MAX_SAMPLE_AGE_SEC = 1;
-/**
- * How often the player is asked while a move the listener made is being looked for: the answer that
- * says it has loaded the spot is the one the bar is held for, and at the rate the player is followed
- * at otherwise it arrives a whole poll late.
- */
-const STATUS_SEEK_INTERVAL_MS = 100;
-/** How long a move is looked for this way before the player is followed at the ordinary rate again. */
-const STATUS_SEEK_LIMIT_MS = 3000;
 /** A player that stopped this close to the length has finished the track. */
 const END_TOLERANCE_SEC = 0.75;
+/**
+ * Under the player's own single repeat, a playing answer this close to the start after one this
+ * close to the end is the track going round again (answers are half a second apart; Soloist's own
+ * end reading allows 2.5 s), not a seek of the listener's: those are sent from here and fenced off.
+ */
+const REPEAT_WRAP_SLACK_SEC = 3;
 /**
  * A window that handed its player over is destroyed once its replacement shows, a second or two
  * later. Still here after this long, it was not replaced (the main process refused or gave up the
@@ -73,13 +71,47 @@ const STALE_READ_TOLERANCE_SEC = 1;
  */
 const STALE_READ_PLAYING_LIMIT_MS = 10_000;
 /**
- * How far apart the spot the bar was dropped on and the line the song stood on have to be for a read
- * to be told from the other. Nearer than this a read could be either, so none of them is given up.
+ * How often the player is asked while a move the listener made is being looked for: the answer that
+ * says it has loaded the spot is the one the bar is held for, and at the rate the player is followed
+ * at otherwise it arrives a whole poll late.
+ */
+const STATUS_SEEK_INTERVAL_MS = 100;
+/** How long a move is looked for this way before the player is followed at the ordinary rate again. */
+const STATUS_SEEK_LIMIT_MS = 3000;
+
+/**
  * A shorter drag hands the bar back to the player at once, and the spot it stood on is at most this
  * far below it: a listener sees the position step back by under half a second once, and never a jump
  * across the song.
  */
 const SEEK_TARGET_APART_SEC = 0.5;
+
+/**
+ * How long a start of Folia's own may hold the player's reads as its own leftover once its call has
+ * come back. That call is what the wait is for, so this window begins where it returns rather than
+ * where the song was asked for: a start whose call takes half a minute is one still working, and every
+ * read it gives meanwhile names the track before this song. Counting that stretch ended the wait while
+ * the player was still on the track the press had just left, and the read of that leftover was then
+ * taken for a pick of the listener's - which put the screen and the queue back there.
+ *
+ * An advertisement the player sounds meanwhile is not counted either: a free account's start waits one
+ * out inside the call that plays the song (START_CALL_LIMIT_MS on the desktop side is the
+ * advertisement's own wait and one ordinary call on top of it), and that is the call working, not one
+ * that never answers. What is left for this window is the player answering, then taking its time
+ * naming the song: the leftover read of its own before that.
+ */
+const START_PENDING_LIMIT_MS = 15_000;
+/**
+ * How long that call may be out before the wait is taken for one that never comes back. A source that
+ * steers a player of its own gives that call the advertisement's wait and one ordinary call on top of
+ * it (START_CALL_LIMIT_MS on the desktop side, 68s), and waits 70s itself for the answer
+ * (START_ANSWER_LIMIT_MS where it asked), so no honest start runs past this. Past it the wait is over
+ * whether the call settled or not: one that never does must not hold the player's own track as a
+ * leftover for the rest of the song.
+ */
+const START_CALL_LIMIT_MS = 70_000;
+
+
 
 export type ExternalPlaybackEvent =
     | { type: 'status' }
@@ -90,23 +122,69 @@ export type ExternalPlaybackEvent =
     | { type: 'failure'; error: unknown }
     | { type: 'foreign-track' }
     // A player whose listener changes what it plays from its own window moved on to a track Folia
-    // did not ask for: that track is taken over by the bridge, and this session ends with it. An
-    // advertisement is never this: it is said as `advertisement` above.
+    // did not ask for: that track is taken over by the bridge, and this session ends with it.
     | { type: 'track-changed'; status: ProviderExternalPlaybackStatus }
+    // The player fell back to a coarser channel (or came back to its precise one): said once an episode.
     // An advertisement between songs started (active) or ended: the app says so instead of the song.
     | { type: 'advertisement'; active: boolean }
-    // The player fell back to a coarser channel (or came back to its precise one): said once an episode.
     | { type: 'degraded'; active: boolean }
 
 type ExternalSession = {
     song: SongResult;
     songKey: string;
+    /**
+     * The track the player itself last named, by the id it gave: null until one of its answers names
+     * one. Kept apart from `song` on purpose - `song` is the track Folia asked for, this is the
+     * track the player reports it is on, and the two differ for as long as a start of Folia's is on
+     * its way (see `startPending`). A player that names no track of its own leaves it null.
+     */
+    playerMediaId: string | null;
+    /**
+     * Folia has asked the player for this song and its start has not come back yet: the reads taken
+     * meanwhile name the track the player was on before, which is that start's own leftover rather
+     * than a track the listener picked in the player's window. The wait is the start's own - it ends
+     * when the call that plays the song returns - with a limit for one that never does.
+     */
+    startPending: boolean;
+    /** When that ask was made, by performance.now(): how long its call may be out (see `waitedOutStart`). */
+    startAskedAtMs: number;
+    /**
+     * That call has returned: whether it took the song, refused it or failed. Only from here is the
+     * wait one the reads are counted against - while it is out, the call is what the wait is for.
+     */
+    startCallReturned: boolean;
+    /**
+     * How much of that wait an advertisement has already taken: none of it is spent there, since the
+     * call that plays the song waits the advertisement out itself (see `waitedOutStart`).
+     */
+    startWaitedMs: number;
+    /** When the part of the wait that counts began: the call's return, and after every advertisement. */
+    startWaitedAtMs: number;
+    /** The log line saying the player still names the track before this one has been written. */
+    startLeftoverNoted: boolean;
+    /**
+     * This session is a player taken over in place, not a song this app started in it: what the player
+     * sounds is the listener's, and leaving the route does not stop it (see `stopExternalPlayback`).
+     */
+    takenOver: boolean;
+    /**
+     * The track the player was on when this start was asked for - by the id it gave, or through its
+     * song where it named none. A read naming that track while the start is on its way is this
+     * start's leftover; a read naming any other one is the listener's pick in the player's window and
+     * is taken at once, so a short wait never hides a listener's own change for long.
+     */
+    leftoverMediaId: string | null;
+    leftoverSongKey: string | null;
+    /** That track's names, for a player that reports its track by them alone (the coarse channel). */
+    leftoverShown: { title: string; artist: string } | null;
     attempt: number;
     clock: ReturnType<typeof createExternalClock>;
     durationSec: number | null;
     /** The app has shown this song: only then may the player drive the transport and the shim. */
     announced: boolean;
     playing: boolean;
+    /** The player is sounding an advertisement: no lyric read, and the song's clock stands still. */
+    advertisement: boolean;
     /** The player accepted a start/resume and is still buffering: shown as loading, not paused. */
     starting: boolean;
     /** The position of the last playing answer, to tell real progress from an optimistic flag. */
@@ -119,8 +197,6 @@ type ExternalSession = {
     skipped?: 'next' | 'previous';
     /** Set when the player moved to a track this app did not ask for. */
     foreign: boolean;
-    /** The player is sounding an advertisement: no lyric read, and the song's clock stands still. */
-    advertisement: boolean;
     /** The last answer came from the player's fallback channel. */
     degraded: boolean;
     /** What the song's provider declared about its player (`omni.externalPlaybackTraits`). */
@@ -145,8 +221,31 @@ type ExternalSession = {
      */
     trackRepeatPending: boolean;
 
+
     /** The player now belongs to the window replacing this one: answers are no longer acted on. */
+    /** How many moves the listener has asked for: an ask that names the timeline before one of
+     * them, or that lands while one is on its way, is dropped rather than followed. */
+    seekCount: number;
+    /** An answer naming the spot a move landed on has been followed: the move is done with. */
+    seekLanded: boolean;
+    /**
+     * The spot a move landed on, in seconds, with the moment it landed: the player is asked every
+     * tenth of a second until an answer names it, so the wait is not the ordinary half second.
+     * Null while no move is being looked for.
+     */
+    seekFollowAtSec: number | null;
+    seekFollowLandedMs: number;
+    /**
+     * The last answer said the player turned its own song round. The turn is one jump in the song
+     * whoever reads it, so the observers are told once however many answers name it.
+     */
+    replaying: boolean;
     handedOver: boolean;
+    /**
+     * A surface player (plan §4.2) dies with this window, so the next window cannot take it over: it is paused
+     * when handed over and starts again there. True when it was sounding then, to sound again if taken back.
+     */
+    surfaceResumes: boolean;
     preparedQueueKey: string;
     /**
      * How many moves the listener has asked for: an ask for the position that was already on its way
@@ -197,16 +296,6 @@ type ExternalSession = {
     staleReadRunningSinceMs: number | null;
     /** A read of the old line was given up for this move: the bar was running ahead of the player. */
     staleReadGivenUp: boolean;
-    /** An answer naming the spot the move landed on has been followed: the move is done with. */
-    seekLanded: boolean;
-    /**
-     * The spot a move of the listener's landed on, in seconds, with the moment it landed: while the
-     * spot is still being looked for the player is asked every tenth of a second until an answer
-     * names it, so the wait for it is not the ordinary half second on top of the move. Null while no
-     * move is being looked for.
-     */
-    seekFollowAtSec: number | null;
-    seekFollowLandedMs: number;
     /** How far the bar ran ahead of the spot the player landed on, in seconds: held until it catches up. */
     landingHoldSec: number | null;
     /**
@@ -224,24 +313,19 @@ type ExternalSession = {
     staleReadNoted: boolean;
     /** The player's own last word on where its song stands, in seconds: the line it is on before a move. */
     lastPlayerPositionSec: number | null;
-    /**
-     * The spot the move this one replaced landed on, in seconds, with the moment it was replaced. The
-     * player answers a move it has taken and the one asked for on top of it as one, and goes on naming
-     * the spot it lands on from the first for a while: those answers are the old line still running,
-     * not a spot of the player's own. Null while no move has been replaced.
-     */
     replacedLandingSec: number | null;
     replacedLandingAtMs: number;
-    /**
-     * The last answer said the player had turned its own song round. The turn is one jump in the song
-     * whoever reads it, so the observers are told once however many answers name it.
-     */
-    replaying: boolean;
 };
 
 export const externalMediaShim = new MediaShim('external:');
 
 let session: ExternalSession | null = null;
+/**
+ * The session, read anew. A take-over, a start or a hand-over replaces it while an answer of the
+ * player's is still on its way, so a reader that took it before such an answer must ask again: the
+ * local it kept says nothing about what the session is now.
+ */
+const currentSession = (): ExternalSession | null => session;
 let attemptCounter = 0;
 let timer: ReturnType<typeof setTimeout> | null = null;
 /** Takes a handed-over player back when the window was not replaced (`HANDOVER_RECLAIM_MS`). */
@@ -251,8 +335,16 @@ let reclaimTimer: ReturnType<typeof setTimeout> | null = null;
  * take-over that restore ends with lands handed over (`handOverExternalPlaybackDuringRestore`).
  */
 let handOverOnAdoption = false;
+const handingOnAtAdoption = (): boolean => handOverOnAdoption;
 let pollRunning = false;
 let installed = false;
+/** The watches the install set up, so a second install after a teardown starts from nothing. */
+const stopInstalledWatches: Array<() => void> = [];
+/**
+ * The session is being given up because nothing of this route belongs to the source any more: the poll
+ * that comes back unsupported says nothing about the song and is not reported as its failure.
+ */
+let quietStop = false;
 let ownWriteDepth = 0;
 let failureNoted = false;
 /** How many answers in a row did not come: each one pushes the next ask further out. */
@@ -281,6 +373,10 @@ let startPendingOverdueNoted = false;
 let startCounter = 0;
 /** The coarser channel is told once in a run of Folia, not once per episode. */
 let degradedNotified = false;
+/** The single repeat last sent to the player, or null when unknown (a new start, a failed write). */
+let appliedRepeatOne: boolean | null = null;
+/** A failed repeat write is tried again on each answer; it is said once until one succeeds. */
+let repeatFailureNoted = false;
 const listeners = new Set<(event: ExternalPlaybackEvent) => void>();
 
 const emit = (event: ExternalPlaybackEvent) => {
@@ -321,6 +417,9 @@ export const isExternalRoute = () => usePlaybackStore.getState().playbackRoute =
  * has shown the track and announced it. Before that the old song is still on screen, so observers
  * and the lyric clock must keep using what they used before.
  */
+/** Whether the player is sounding an advertisement of its own between Folia's songs. */
+export const isExternalAdvertisement = () => isExternalPlaybackSounding() && session?.advertisement === true;
+
 export const isExternalPlaybackSounding = () => isExternalRoute() && session?.announced === true;
 
 /** Background reads wait for actual player progress, not an optimistic playing flag. */
@@ -334,9 +433,6 @@ export const getExternalPosition = () => session?.clock.read() ?? 0;
 /** Whether the external player is paused (also true while a track loads). */
 export const isExternalPaused = () => session ? !session.playing : false;
 
-/** Whether the player is sounding an advertisement of its own between Folia's songs. */
-export const isExternalAdvertisement = () => isExternalPlaybackSounding() && session?.advertisement === true;
-
 /** The song the external player was told to play, or null. */
 export const getExternalSong = () => session?.song ?? null;
 
@@ -346,6 +442,91 @@ export const subscribeExternalPlayback = (listener: (event: ExternalPlaybackEven
     return () => {
         listeners.delete(listener);
     };
+};
+
+/**
+ * How long of the wait for a start of Folia's has really gone by, once its call has come back: every
+ * read banks the time since the one before it, except while an advertisement sounds - that is the
+ * player working through what the call that plays the song waits out itself (START_CALL_LIMIT_MS on
+ * the desktop side), not a call that never answers. Counted, it ended the wait while the player was
+ * still on the track before this song, and the read of that leftover was then taken for a pick of the
+ * listener's.
+ *
+ * While the call is still out nothing is banked: the call is the start's own limit, and the reads it
+ * gives meanwhile name the track before this song whatever it is doing.
+ */
+const waitedSinceLastRead = (current: ExternalSession): number => {
+    const now = performance.now();
+    if (current.startCallReturned && !current.advertisement) {
+        current.startWaitedMs += Math.max(0, now - current.startWaitedAtMs);
+    }
+    current.startWaitedAtMs = now;
+    return current.startWaitedMs;
+};
+
+/**
+ * Whether that call has been out too long to be one still working. It gives up the wait itself on the
+ * desktop side (START_CALL_LIMIT_MS there), and the source that asked for the song gives up its own
+ * answer a little after that (START_ANSWER_LIMIT_MS): a call that runs past both never settles, so the
+ * reads from here are the player's own - a track the listener picked is adopted rather than waited
+ * through for the rest of the song.
+ */
+const startCallOverdue = (current: ExternalSession): boolean => (
+    !current.startCallReturned && performance.now() - current.startAskedAtMs > START_CALL_LIMIT_MS
+);
+
+/**
+ * That start the session is waiting for, as long as its limit is not spent: false where the reads have
+ * spent the window it has once its call is back, and the session is told so there - the reads are the
+ * player's own from that point, so a track the listener picked is adopted rather than waited through
+ * for the rest of the song.
+ */
+const waitedOutStart = (current: ExternalSession): boolean => {
+    if (startCallOverdue(current)) {
+        current.startPending = false;
+        console.warn('[ExternalPlayback] the start never came back; the reads are the player\'s own again', { songKey: current.songKey });
+        return false;
+    }
+    if (current.startWaitedMs <= START_PENDING_LIMIT_MS) return true;
+    // The player answered and then took its time naming this song: past the window the reads are its
+    // own again, so a track the listener picked is adopted.
+    current.startPending = false;
+    console.warn('[ExternalPlayback] the start never landed; the reads are the player\'s own again', { songKey: current.songKey });
+    return false;
+};
+
+/**
+ * Whether what the player answers now is the leftover of a start of Folia's that is still on its way:
+ * the read names the track the player was on before this start, so it says nothing about the song
+ * Folia asked for. A read naming the song itself ends the wait at once, and a read naming any third
+ * track is the listener's own pick in the player's window - both are judged as they stand, so waiting
+ * out a slow start never hides a change the listener made there.
+ */
+const startHidesPlayerTrack = (current: ExternalSession, status: ProviderExternalPlaybackStatus): boolean => {
+    if (!current.startPending) return false;
+    // What the player was on before this start is the only track a read of the wait may name without
+    // being the listener's own pick. Where nothing is known of that track (a player this run has not
+    // followed yet), no read can be told apart as a leftover, and they are all judged as they stand.
+    const known = current.leftoverMediaId !== null || current.leftoverSongKey !== null;
+    if (!known) return false;
+    if (!namesTheLeftoverTrack(current, status)) return false;
+    return waitedOutStart(current);
+};
+
+/** A song's names as a player that reports no track id shows them: its title and its artists. */
+const shownTrackOfSong = (song: SongResult): { title: string; artist: string } => ({
+    title: song.name ?? '',
+    artist: (song.artists ?? []).map(artist => (typeof artist === 'string' ? artist : artist?.name ?? '')).filter(Boolean).join(', '),
+});
+
+/** Whether what the player names now is the track it was on before the start of Folia's. */
+const namesTheLeftoverTrack = (current: ExternalSession, status: ProviderExternalPlaybackStatus): boolean => {
+    if (status.mediaId) return status.mediaId === current.leftoverMediaId;
+    const shown = status.shownTrack;
+    if (!shown || !current.leftoverShown) return false;
+    const fold = (text: string) => text.normalize('NFKC').trim().toLocaleLowerCase().replace(/\s+/gu, ' ');
+    return fold(shown.title) === fold(current.leftoverShown.title)
+        && fold(shown.artist) === fold(current.leftoverShown.artist);
 };
 
 const withoutRouteGuard = (write: () => void) => {
@@ -369,6 +550,19 @@ const stopTimer = () => {
  */
 export const statusRetryDelayMs = (failures: number): number => (
     Math.min(STATUS_RETRY_INTERVAL_MS * 2 ** Math.max(0, failures - 1), STATUS_RETRY_MAX_INTERVAL_MS)
+);
+
+/**
+ * How soon the player is asked again. A song is followed at the ordinary rate, and a move of the
+ * listener's that the player has taken but not loaded yet is looked for every tenth of a second until
+ * it is: the answer that says the spot has loaded is what the bar is held for, and asking at the
+ * ordinary rate leaves it a whole poll late. Past the limit the ordinary rate is back, so a player
+ * that never loads the spot is not asked that often for the rest of the song.
+ */
+const followDelayMs = (current: ExternalSession): number => (
+    current.seekFollowAtSec === null || performance.now() > current.seekFollowLandedMs + STATUS_SEEK_LIMIT_MS
+        ? STATUS_INTERVAL_MS
+        : STATUS_SEEK_INTERVAL_MS
 );
 
 /**
@@ -520,8 +714,7 @@ const refreshPreparedQueue = () => {
     // steered by its own program) is offered the three songs it may hold room for; every other player
     // is offered the two this route has always prepared, and drops what it has no room for.
     const most = current.traits.startsWithoutWaiting ? PREPARED_TAIL : PREPARED_SONGS;
-    // 这一轮随机的排列由这里读好再传进去：externalQueue 是 utils，自己不许碰 store。
-    const next = externalQueueSuccessors(current.song, state.playQueue, loopMode, state.isFmMode, omni.canPlaySong, most, readShuffleRound());
+    const next = externalQueueSuccessors(current.song, state.playQueue, loopMode, state.isFmMode, omni.canPlaySong, most);
     // The mode is part of the key: repeat one and the end of a queue both hand the player nothing, and
     // the second one has nothing to take back.
     const key = JSON.stringify([next.map(getPlaybackSongKey), retract]);
@@ -780,8 +973,79 @@ const markPaused = (positionSec: number, holdLimitSec?: number) => {
     emit({ type: 'status' });
 };
 
+/**
+ * Single loop, outside Personal FM: the station decides what comes next there, so a track handed to the player's own
+ * repeat would leave the station unable to move on. Everywhere else the track plays again rather than the queue
+ * moving on, as it does on the app's own decks.
+ */
+const loopsCurrentTrack = () => (
+    useAudioSettingsStore.getState().loopMode === 'one' && !usePlaybackStore.getState().isFmMode
+);
+
+// Single loop where the player did not go round by itself (it has no `setRepeatOne`, or the repeat
+// did not take): the track that ended is started again from its start in the same player, as
+// <audio loop> does on the web route; the queue is never told. Started anew rather than sought
+// back: a player that finished a track may no longer hold it (Soloist goes on to a track of its
+// own, MusicKit's queue is over). Answers sampled before the restart are dropped by the revision.
+const replayEndedTrack = (current: ExternalSession) => {
+    const revision = ++current.positionRevision;
+    current.ended = false;
+    // Still playing as far as the transport goes: a pause pressed while the restart lands is a
+    // pause (both players take it after the start), not a resume of a player shown as playing.
+    current.playing = true;
+    current.seekPending = true;
+    current.prefetchReady = false;
+    current.sampledPosition = null;
+    current.clock.sync({ positionSec: 0, paused: true, holdBackward: false });
+    externalMediaShim.markSeeked();
+    console.info('[ExternalPlayback] single loop: the track starts again', { songKey: current.songKey });
+    void omni.playSongExternally(current.song, 0).then(() => {
+        // A start may have put the player's own repeat back to off (MusicKit's does): sent again.
+        if (session !== current) return;
+        appliedRepeatOne = null;
+        syncExternalRepeatOne();
+    }, (error: unknown) => {
+        if (session !== current || current.positionRevision !== revision) return;
+        console.warn('[ExternalPlayback] the track could not be started again for single loop', error);
+        // Left ended and paused at its end: the player may go on answering "ended", and that must
+        // not start it again (and say so again) every half second. Play from the listener restarts it.
+        markPaused(current.durationSec ?? 0);
+        current.ended = true;
+        emit({ type: 'failure', error });
+    }).finally(() => {
+        if (session === current && current.positionRevision === revision) current.seekPending = false;
+    });
+};
+
+/**
+ * Hands the player its own single repeat when it has one (`setRepeatOne`), as the hifi route sets
+ * mpv's loop-file: the player then goes round by itself with no gap. Sent on every start and on
+ * every change of the loop mode; a player without it is left to `replayEndedTrack`.
+ */
+function syncExternalRepeatOne(): void {
+    const current = session;
+    if (!current || current.handedOver || !isExternalRoute()) return;
+    const wanted = loopsCurrentTrack();
+    if (appliedRepeatOne === wanted) return;
+    appliedRepeatOne = wanted;
+    void omni.setExternalPlaybackRepeatOne(current.song, wanted).then(() => {
+        repeatFailureNoted = false;
+    }, (error: unknown) => {
+        // Unknown again: the next answer from the player sends it again (see poll).
+        if (appliedRepeatOne === wanted) appliedRepeatOne = null;
+        if (!repeatFailureNoted) {
+            repeatFailureNoted = true;
+            console.warn('[ExternalPlayback] the player single repeat could not be set', error);
+        }
+    });
+}
+
 const markEnded = (positionSec: number) => {
     if (!session || session.ended) return;
+    if (loopsCurrentTrack()) {
+        replayEndedTrack(session);
+        return;
+    }
     session.ended = true;
     // Read before `playing` is cleared: it is true only once the player itself said it was sounding
     // this song, so an end without it is not that song's end (see `ExternalPlaybackEvent`).
@@ -800,6 +1064,7 @@ const applyStatus = (status: ProviderExternalPlaybackStatus, sampledAtMs: number
     if (!session || session.handedOver) return;
     const current = session;
     const positionSec = status.positionMs / 1000;
+    const previousSample = current.sampledPosition;
     // A late completion belonging to the previous song cannot fill or finish the new session.
     if (!current.announced && !status.mediaId) return;
     // Told before the song is on screen too: an advertisement is not about this song, and the
@@ -809,6 +1074,10 @@ const applyStatus = (status: ProviderExternalPlaybackStatus, sampledAtMs: number
         current.advertisement = advertisement;
         emit({ type: 'advertisement', active: advertisement });
     }
+    // How long a start of Folia's has been waited for is measured here, read by read, and stops for
+    // as long as an advertisement sounds: the call that plays the song waits that one out itself (see
+    // `waitedSinceLastRead`).
+    if (current.startPending) waitedSinceLastRead(current);
     const degraded = status.degraded === true;
     if (degraded !== current.degraded) {
         current.degraded = degraded;
@@ -823,8 +1092,41 @@ const applyStatus = (status: ProviderExternalPlaybackStatus, sampledAtMs: number
     // no track - reports the one it moved to that way: it is another song all the same, and is taken
     // over as the ones a player names by id are.
     const namedOther = status.shownTrack !== undefined;
-    if ((status.mediaId || namedOther) && !omni.isExternalPlaybackStatusForSong(current.song, status)) {
+    const forTheSongAskedFor = omni.isExternalPlaybackStatusForSong(current.song, status);
+    // The player reports a track of its own that is not the one Folia asked for: kept, since what the
+    // player says and what Folia expects are two different things (see the session's own words).
+    if (status.mediaId) current.playerMediaId = status.mediaId;
+    // An advertisement says the same of every song - the one the player is loading it for included -
+    // so it lands no start: what it names is the track the player is about to leave or about to play,
+    // and the call that plays that song answers for it.
+    if (forTheSongAskedFor && !advertisement) {
+        // The player named the song Folia asked for: whatever start was still on its way has landed,
+        // and the reads from here on are about that song.
+        current.startPending = false;
+    }
+    if ((status.mediaId || namedOther) && !forTheSongAskedFor) {
         if (!current.announced) return;
+        // A start of Folia's is on its way, or landed a moment ago: what the player names is the track
+        // it is leaving behind, not one the listener picked in its window. Waiting it out is what
+        // keeps a press of Folia's own - "previous" answered by the player a moment later, with the
+        // song before it - from being read as the listener's own pick, which put the screen back on
+        // the track the listener had just left. The wait ends with the start itself (or its limit),
+        // and the read after it is judged as it stands.
+        if (startHidesPlayerTrack(current, status)) {
+            if (!current.startLeftoverNoted) {
+                current.startLeftoverNoted = true;
+                console.info('[ExternalPlayback] the player still names the track before the one Folia asked for; it is the start\'s own leftover', { songKey: current.songKey, playerMediaId: status.mediaId });
+            }
+            // The player has not taken the song yet: the route is shown loading it, and none of what
+            // the leftover says - its position, its end - is this song's.
+            current.playing = false;
+            current.starting = true;
+            current.sampledPosition = previousSample;
+            syncClock(current.clock.read(), true, sampledAtMs, true);
+            if (!usePlaybackStore.getState().isLoadingToPlay) usePlaybackStore.getState().startLoadingToPlay();
+            emit({ type: 'status' });
+            return;
+        }
         if (!current.foreign) {
             current.foreign = true;
             // A player whose listener changes what it plays from its own window is followed: the
@@ -876,6 +1178,7 @@ const applyStatus = (status: ProviderExternalPlaybackStatus, sampledAtMs: number
     // followed, since following it forgets the move.
     const answeredForTheSpot = !staleMoveRead && namesTheLandingSpot;
     if (answeredForTheSpot) current.seekLanded = true;
+
     // A read that still names the spot before the move applies everything it says about the player -
     // it is stopped, or it has started - and nothing it says about where the song stands: that is the
     // spot the bar was dropped on, which the clock already runs on from. What it gets instead of a
@@ -888,15 +1191,7 @@ const applyStatus = (status: ProviderExternalPlaybackStatus, sampledAtMs: number
     // jumping backwards a poll after the drop had already landed. A move whose answers never named the
     // old line is followed as it always was: the player was already there when it answered.
     if (!staleMoveRead && landedHoldSec !== null) current.landingHoldSec = landedHoldSec;
-    // The lead is kept for as long as the bar is ahead of the player: while the answers go on naming the
-    // line the song stood on the bar runs on past the spot the move landed on, so the lead it holds is
-    // the one it stands at now rather than the one it was found with. It is given up once the player
-    // has come up to the bar, and a lead past the longest one played out is left to the clock.
-    if (current.landingHoldSec !== null) {
-        const leadSec = current.clock.read() - positionSec;
-        if (leadSec <= 0) current.landingHoldSec = null;
-        else current.landingHoldSec = Math.max(current.landingHoldSec, leadSec);
-    }
+    if (current.landingHoldSec !== null && current.clock.read() - positionSec > current.landingHoldSec) current.landingHoldSec = null;
     const settledSpotSec = staleMoveRead ? current.seekSettledAtSec ?? positionSec : positionSec;
     if (status.isPlaying && status.mediaId && !status.seeking) {
         // The first answer after a move says where the player is now rather than where the song went
@@ -941,13 +1236,31 @@ const applyStatus = (status: ProviderExternalPlaybackStatus, sampledAtMs: number
     }
     // A song already playing that the player buffers again - after a move, on a resume - goes on
     // playing: the clock runs on and nothing is shown loading. Only a start still loading is.
-    if (status.starting === true && !status.isPlaying && current.playing) return;
+    // The read it names is not where the song is heard, so the last one that was stays for the next.
+    if (status.starting === true && !status.isPlaying && current.playing) {
+        current.sampledPosition = previousSample;
+        return;
+    }
     // An accepted start that is still buffering is loading, not a pause of the listener's.
     current.starting = status.starting === true && !status.isPlaying;
     if (current.starting) {
         current.playing = false;
         syncClock(current.clock.read(), true, sampledAtMs, true);
         if (!usePlaybackStore.getState().isLoadingToPlay) usePlaybackStore.getState().startLoadingToPlay();
+        emit({ type: 'status' });
+        return;
+    }
+    // The player was told to repeat the track and stops for a moment at its start right after it
+    // was heard near the end: MusicKit goes round so (playing, then stopped with no item for one
+    // answer, then playing from the start: seen 2026-11-11). That is the track going round, not a
+    // pause of the listener's; a stop that lasts is a pause on the next answer (no sample then).
+    const durationKnown = current.durationSec;
+    if (!status.isPlaying && !status.ended && appliedRepeatOne === true && loopsCurrentTrack() && current.playing
+        && durationKnown !== null && previousSample !== null && previousSample >= durationKnown - REPEAT_WRAP_SLACK_SEC
+        && positionSec < REPEAT_WRAP_SLACK_SEC) {
+        console.info('[ExternalPlayback] single loop: the player is going round', { songKey: current.songKey });
+        syncClock(positionSec, false, sampledAtMs, false);
+        externalMediaShim.markSeeked();
         emit({ type: 'status' });
         return;
     }
@@ -999,7 +1312,21 @@ const applyStatus = (status: ProviderExternalPlaybackStatus, sampledAtMs: number
     }
     if (status.isPlaying) {
         if (current.ended) current.ended = false;
-        if (!current.playing) {
+        // The player's own single repeat went round: from near the end to near the start. Soloist
+        // buffers as it goes round, so the answer before may have been a buffering one (shown as
+        // loading, `playing` false): then the clock, held where it was, says where it came from.
+        const cameFromSec = current.playing ? previousSample : current.clock.read();
+        const wentRound = loopsCurrentTrack() && durationSec !== null && cameFromSec !== null
+            && cameFromSec >= durationSec - REPEAT_WRAP_SLACK_SEC && positionSec < REPEAT_WRAP_SLACK_SEC;
+        if (wentRound) {
+            // The clock goes back with it, and the observers hear a seek, as <audio loop> fires one
+            // when it goes round.
+            console.info('[ExternalPlayback] single loop: the player went round', { songKey: current.songKey });
+            if (current.playing) syncClock(positionSec, false, sampledAtMs, false);
+            else markPlaying(positionSec);
+            externalMediaShim.markSeeked();
+            emit({ type: 'status' });
+        } else if (!current.playing) {
             // The play the answer says is taken, and so is the spot the bar was dropped on: a read that
             // still names where the song stood is not the spot the song starts from here.
             markPlaying(settledSpotSec);
@@ -1040,19 +1367,6 @@ const applyStatus = (status: ProviderExternalPlaybackStatus, sampledAtMs: number
     markPaused(settledSpotSec, settledMove ? 0 : undefined);
 };
 
-/**
- * How soon the player is asked again. A song is followed at the ordinary rate, and a move of the
- * listener's that the player has taken but not loaded yet is looked for every tenth of a second until
- * it is: the answer that says the spot has loaded is what the bar is held for, and asking at the
- * ordinary rate leaves it a whole poll late. Past the limit the ordinary rate is back, so a player
- * that never loads the spot is not asked that often for the rest of the song.
- */
-const followDelayMs = (current: ExternalSession): number => (
-    current.seekFollowAtSec === null || performance.now() > current.seekFollowLandedMs + STATUS_SEEK_LIMIT_MS
-        ? STATUS_INTERVAL_MS
-        : STATUS_SEEK_INTERVAL_MS
-);
-
 async function poll(): Promise<void> {
     const current = session;
     if (!current || current.handedOver || pollRunning || !isExternalRoute()) return;
@@ -1060,6 +1374,7 @@ async function poll(): Promise<void> {
     pollRunning = true;
     const startedAt = performance.now();
     const revisionAtAsk = current.positionRevision;
+
     let delay = STATUS_INTERVAL_MS;
     let answered = false;
     try {
@@ -1069,15 +1384,28 @@ async function poll(): Promise<void> {
         // held for a move that is still in flight, so that the ask the move sends is the one that says
         // where the song was left.
         if (session !== current || !isExternalRoute() || current.positionRevision !== revisionAtAsk) return;
+
         // The answer names a position the page read about half a round trip ago.
         applyStatus(status, (startedAt + performance.now()) / 2);
         answered = true;
         failureNoted = false;
         pollFailures = 0;
+        // A repeat write that failed (or was skipped while handed over) is sent again.
+        if (appliedRepeatOne === null) syncExternalRepeatOne();
     } catch (error) {
         // Handed over meanwhile, or a move of the listener's owns the timeline: a failed answer says
         // nothing this window acts on either.
-        if (session !== current || current.handedOver || !isExternalRoute() || current.positionRevision !== revisionAtAsk) return;
+        // Read anew rather than from the one this poll took: a hand-over or a newer start may have
+        // replaced it while the answer was on its way, and that is what the check asks.
+        const now = currentSession();
+        if (now !== current || now.handedOver || !isExternalRoute() || now.positionRevision !== revisionAtAsk) return;
+
+        if (quietStop) {
+            // The session is being given up because the source took this song's way of playing away: an
+            // answer that cannot be asked says nothing about the song, and the listener is not told it
+            // failed. The session itself goes with that same giving up.
+            return;
+        }
         pollFailures += 1;
         delay = retryDelayFor(current, pollFailures);
         if (!failureNoted) {
@@ -1090,7 +1418,8 @@ async function poll(): Promise<void> {
         if (current.playing || current.starting) markPaused(current.clock.read());
     } finally {
         pollRunning = false;
-        if (session === current && !current.handedOver && isExternalRoute()) {
+        const held = currentSession();
+        if (held === current && !held.handedOver && isExternalRoute()) {
             // The rate the move asks for is read here, after the answer: the very answer that lands the
             // move is the one that hands the song back to the ordinary rate.
             if (answered) delay = followDelayMs(current);
@@ -1110,6 +1439,13 @@ const settingsVolume = () => {
  * slider or pressing a volume key here. A player that was only taken over keeps the listener's own
  * level, so the first is held back until a song of Folia's is started; the second is the listener
  * asking for it in Folia, and is passed on.
+ *
+ * The second is deliberately not held back, whatever the take-over says (A3's review asked for it):
+ * the level the app follows by itself is the one an earlier run left in the settings, and putting that
+ * over the player is the thing a take-over must not do; a drag of the slider or a press of the volume
+ * keys is the listener acting in this window on the song they see, and a player this app has taken over
+ * is the one they see. Holding it back would make Folia's own slider do nothing while its screen shows
+ * a song it is following.
  */
 export type ExternalVolumeSource = 'sync' | 'user';
 
@@ -1124,7 +1460,7 @@ export function setExternalPlaybackVolume(level = settingsVolume(), source: Exte
     // The player was only taken over: the level it sounds at is the listener's own, set in the
     // player's window, and a take-over does not put Folia's over it. A start of Folia's own does,
     // and so does the listener moving the level here: that is their own action, taken in Folia.
-    if (takeoverPending && source === 'sync') return;
+    if ((takeoverPending || current.takenOver) && source === 'sync') return;
     if (sendingVolume !== null) {
         wantedVolume = level;
         wantedSource = source;
@@ -1263,6 +1599,11 @@ export function startExternalPlayback(song: SongResult, startSec = 0, { userActi
     const clock = createExternalClock();
     clock.setDuration(durationSec);
     clock.sync({ positionSec: Math.max(0, startSec), paused: true });
+    // The track the player is on right now is the one this start leaves behind: what a read taken
+    // while it is on its way may name without that read being the listener's own pick.
+    const leftBehind = session && playsInSamePlayer(session.song, song)
+        ? { mediaId: session.playerMediaId, songKey: session.songKey, shown: shownTrackOfSong(session.song) }
+        : { mediaId: null, songKey: null, shown: null };
     // What this song's provider declared: a start that is no answer at all, asks that space themselves
     // out. Every other player keeps the app's own waiting and cadence. Read once here and held for
     // the session: what the session follows is the way of playing it was started with, even where
@@ -1274,14 +1615,19 @@ export function startExternalPlayback(song: SongResult, startSec = 0, { userActi
     const loopOne = singleLoop ?? isRepeatOneSong();
     const startsLooping = loopOne && traits.loopsTrackNatively;
     session = {
-        song, songKey, attempt, clock, durationSec, traits,
+        song, songKey, attempt, clock, durationSec, traits, surfaceResumes: false,
+        // The start below asks the player for this song: until that call returns, what the player
+        // answers still names the track it was on before (see the session's own words).
+        playerMediaId: leftBehind.mediaId, startPending: true, startAskedAtMs: askedAt, startCallReturned: false, startWaitedMs: 0, startWaitedAtMs: askedAt,
+        startLeftoverNoted: false, takenOver: false,
+        leftoverMediaId: leftBehind.mediaId, leftoverSongKey: leftBehind.songKey, leftoverShown: leftBehind.shown,
         announced: false, playing: false, starting: false, sampledPosition: Math.max(0, startSec), prefetchReady: false, live: false, ended: false, foreign: false,
         // What the player holds of its repeat is unknown here even where this start asked for one of
         // its own: an ask is not an answer, and a player may refuse it. The record stays unknown and
         // the first sync after the song is shown asks the player what it holds. Where the start did
         // carry the ask, that sync asks for the same value again and the player, already repeating
         // the track, writes nothing.
-        advertisement: false, degraded: false, trackRepeat: null, trackRepeatAsked: false, trackRepeatPending: false, handedOver: false, preparedQueueKey: '', positionRevision: 0, seekPending: false, seekBeforeSec: null, seeking: false, afterSeek: false, seekSettledAtSec: null, seekSettledFromSec: null, seekSettledLandedMs: 0, seekSettledAskedMs: 0, staleReadAtSec: null, staleReadRunningSinceMs: null, staleReadPlayingSinceMs: null, staleReadGivenUp: false, landingHoldSec: null, moveHeldUntilMs: 0, seekFollowAtSec: null, seekFollowLandedMs: 0, seekLanded: false, staleReadNoted: false, lastPlayerPositionSec: null, replacedLandingSec: null, replacedLandingAtMs: 0, replaying: false,
+        advertisement: false, degraded: false, trackRepeat: null, trackRepeatAsked: false, trackRepeatPending: false, handedOver: false, preparedQueueKey: '', positionRevision: 0, seekPending: false, seekBeforeSec: null, seeking: false, afterSeek: false, seekSettledAtSec: null, seekSettledFromSec: null, seekSettledLandedMs: 0, seekSettledAskedMs: 0, staleReadAtSec: null, staleReadRunningSinceMs: null, staleReadPlayingSinceMs: null, staleReadGivenUp: false, landingHoldSec: null, moveHeldUntilMs: 0, staleReadNoted: false, lastPlayerPositionSec: null, seekCount: 0, seekFollowAtSec: null, seekFollowLandedMs: 0, seekLanded: false, replacedLandingSec: null, replacedLandingAtMs: 0, replaying: false,
     };
     failureNoted = false;
     pollFailures = 0;
@@ -1297,6 +1643,9 @@ export function startExternalPlayback(song: SongResult, startSec = 0, { userActi
     appliedVolume = null;
     volumeFailureNoted = false;
     setExternalPlaybackVolume();
+    // Its single repeat too, for the same reasons; sent again below once it has the song.
+    appliedRepeatOne = null;
+    syncExternalRepeatOne();
     startPendingAttempt = attempt;
     startPendingSince = askedAt;
     startPendingOverdueNoted = false;
@@ -1314,6 +1663,11 @@ export function startExternalPlayback(song: SongResult, startSec = 0, { userActi
                 userAction,
                 ...(replaceQueue ? { replaceQueue: true } : {}),
                 ...(startsLooping ? { singleLoop: true } : {}),
+            }).finally(() => {
+                // That call is what the wait for this start was: from here the reads are counted against
+                // the window it has left (see `waitedOutStart`), whether it took the song or not.
+                const asked = currentSession();
+                if (asked?.attempt === attempt) asked.startCallReturned = true;
             });
         } catch (error) {
             timings.playMs = performance.now() - playAskedAt;
@@ -1326,6 +1680,12 @@ export function startExternalPlayback(song: SongResult, startSec = 0, { userActi
             throw error;
         }
         timings.playMs = performance.now() - playAskedAt;
+        // The player has the song: the reads it gives from here on are its own. One ask is sent at
+        // once rather than at the ordinary half second, because the answer that says the song is on
+        // screen is what ends the wait - a press of the listener's taken by the player meanwhile is
+        // adopted on that answer instead of at the next turn of the poll.
+        const started = currentSession();
+        if (started?.attempt === attempt) started.startPending = false;
         if (session?.attempt !== attempt || !isExternalRoute()) {
             // Overtaken while the player was starting it. A newer song in the same player replaces it
             // there; otherwise the stop sent when it was overtaken may have reached the player before
@@ -1342,6 +1702,8 @@ export function startExternalPlayback(song: SongResult, startSec = 0, { userActi
         volumeEpoch += 1;
         appliedVolume = null;
         setExternalPlaybackVolume();
+        appliedRepeatOne = null;
+        syncExternalRepeatOne();
         // The incoming clock is seeded from what the player has, without waiting for the answer: the
         // poll that follows asks the same question half a second later, so waiting here only holds
         // whoever asked for the start.
@@ -1354,6 +1716,9 @@ export function startExternalPlayback(song: SongResult, startSec = 0, { userActi
             timings.statusMs = performance.now() - seededAt;
             console.warn('[ExternalPlayback] Initial player status unavailable', error);
         });
+        // The ordinary next ask is the judgment once the wait is over: the start call has returned, so
+        // what that read says is the player's own word rather than its leftover - and it comes half a
+        // second after the start, not seventy.
         schedulePoll(STATUS_INTERVAL_MS);
     })();
     // The queue may be written again once this start lands, whether it took the song or not.
@@ -1413,10 +1778,13 @@ export async function adoptExternalPlayback(song: SongResult): Promise<ExternalT
     clock.sync({ positionSec: 0, paused: true });
     session = {
         song, songKey, attempt, clock, durationSec,
+        // Taken over as it stands: nothing is asked of the player, so no read is a start's leftover.
+        playerMediaId: null, startPending: false, startAskedAtMs: 0, startCallReturned: true, startWaitedMs: 0, startWaitedAtMs: 0, startLeftoverNoted: false,
+        leftoverMediaId: null, leftoverSongKey: null, leftoverShown: null, takenOver: true,
         announced: false, playing: false, starting: false, sampledPosition: null, prefetchReady: false, live: false, ended: false, foreign: false,
         // The traits are read as the take-over starts and held for the session, as a start holds them:
         // what is followed is the way of playing this song was picked up from.
-        advertisement: false, degraded: false, traits: omni.externalPlaybackTraits(song), trackRepeat: null, trackRepeatAsked: false, trackRepeatPending: false, handedOver: false, preparedQueueKey: '', positionRevision: 0, seekPending: false, seekBeforeSec: null, seeking: false, afterSeek: false, seekSettledAtSec: null, seekSettledFromSec: null, seekSettledLandedMs: 0, seekSettledAskedMs: 0, staleReadAtSec: null, staleReadRunningSinceMs: null, staleReadPlayingSinceMs: null, staleReadGivenUp: false, landingHoldSec: null, moveHeldUntilMs: 0, seekFollowAtSec: null, seekFollowLandedMs: 0, seekLanded: false, staleReadNoted: false, lastPlayerPositionSec: null, replacedLandingSec: null, replacedLandingAtMs: 0, replaying: false,
+        advertisement: false, degraded: false, traits: omni.externalPlaybackTraits(song), trackRepeat: null, trackRepeatAsked: false, trackRepeatPending: false, handedOver: false, surfaceResumes: false, preparedQueueKey: '', positionRevision: 0, seekPending: false, seekBeforeSec: null, seeking: false, afterSeek: false, seekSettledAtSec: null, seekSettledFromSec: null, seekSettledLandedMs: 0, seekSettledAskedMs: 0, staleReadAtSec: null, staleReadRunningSinceMs: null, staleReadPlayingSinceMs: null, staleReadGivenUp: false, landingHoldSec: null, moveHeldUntilMs: 0, staleReadNoted: false, lastPlayerPositionSec: null, seekCount: 0, seekFollowAtSec: null, seekFollowLandedMs: 0, seekLanded: false, replacedLandingSec: null, replacedLandingAtMs: 0, replaying: false,
     };
     failureNoted = false;
     externalMediaShim.beginTrack(songKey);
@@ -1431,7 +1799,7 @@ export async function adoptExternalPlayback(song: SongResult): Promise<ExternalT
     } catch (error) {
         console.warn('[ExternalPlayback] the player could not be asked what it has', error);
     }
-    if (session?.attempt !== attempt) return null;
+    if (currentSession()?.attempt !== attempt) return null;
     if (!status?.mediaId || !omni.isExternalPlaybackStatusForSong(song, status)) {
         // Not the song: the route goes back to the app's engine. What the player has (another track
         // the old window's queue moved it to, or nothing) is nobody's now; the caller stops it.
@@ -1450,9 +1818,11 @@ export async function adoptExternalPlayback(song: SongResult): Promise<ExternalT
     appliedVolume = null;
     volumeFailureNoted = false;
     setExternalPlaybackVolume();
+    appliedRepeatOne = null;
+    syncExternalRepeatOne();
     applyStatus(status, sampledAt);
     announceExternalPlayback();
-    if (session?.attempt !== attempt || !isExternalRoute()) return { attempt };
+    if (currentSession()?.attempt !== attempt || !isExternalRoute()) return { attempt };
     // Announcing shows a playing player; a paused one is said here rather than on the next answer.
     if (!session.playing && !session.ended) markPaused(session.clock.read());
     if (handOverOnAdoption) {
@@ -1493,6 +1863,18 @@ export function handOverExternalPlayback(): void {
     stopTimer();
     current.handedOver = true;
     startReclaimTimer();
+    if (omni.playsOnSurface(current.song)) {
+        // A surface player is this window's own page: it goes with the window, and the next window starts the
+        // song again where the snapshot says (restartSurfaceAfterHandoff). Paused now, so the two never sound
+        // at once in the second or two before this window is gone. The transport is not told: the snapshot
+        // already says playing, and a window that was not replaced resumes it (reclaimExternalPlayback).
+        current.surfaceResumes = current.playing;
+        void omni.pauseExternalPlayback(current.song).catch((error: unknown) => {
+            console.warn('[ExternalPlayback] the surface player could not be paused as it was handed over', error);
+        });
+        console.info('[ExternalPlayback] handed the surface song over: the next window starts it again', { songKey: current.songKey });
+        return;
+    }
     console.info('[ExternalPlayback] handed the player over to the next window', { songKey: current.songKey });
 }
 
@@ -1523,7 +1905,58 @@ export function reclaimExternalPlayback(reason: string): void {
     if (!current?.handedOver) return;
     current.handedOver = false;
     console.info('[ExternalPlayback] took the player back: the window was not replaced', { reason, songKey: current.songKey });
+    if (current.surfaceResumes) {
+        // The surface player was paused for the window that did not come: it sounds again, and is followed once
+        // it took the resume (an answer read before that would say paused).
+        current.surfaceResumes = false;
+        appliedRepeatOne = null;
+        syncExternalRepeatOne();
+        void omni.resumeExternalPlayback(current.song).catch((error: unknown) => {
+            console.warn('[ExternalPlayback] the surface player could not be resumed as it was taken back', error);
+            if (session === current) markPaused(current.clock.read());
+        }).finally(() => {
+            if (session === current && !current.handedOver && isExternalRoute()) schedulePoll(0);
+        });
+        return;
+    }
+    // The loop mode may have changed while it was handed over: its repeat is said again.
+    appliedRepeatOne = null;
+    syncExternalRepeatOne();
     if (isExternalRoute()) schedulePoll(0);
+}
+
+/**
+ * A surface song handed over by a window that is gone (plan §4.2, §13): its player went with that window, so
+ * nothing is taken over; the song starts again here at `startSec`, where the snapshot left it, when the
+ * snapshot says it was playing. The song is already on screen (the restore put it there): the start is
+ * announced at once, as an adoption is. Not while this window is itself being replaced in the middle of its
+ * restore (`handOverExternalPlaybackDuringRestore`): the window after it starts the song from the same
+ * snapshot. Answers whether it started; one that failed leaves the song paused, as the play path does.
+ */
+export async function restartSurfaceAfterHandoff(song: SongResult, startSec: number, stillWanted: () => boolean): Promise<boolean> {
+    installExternalPlayback();
+    if (!omni.playsOnSurface(song)) return false;
+    if (handOverOnAdoption) {
+        console.info('[ExternalPlayback] not starting the handed-over surface song: this window is being replaced too');
+        return false;
+    }
+    console.info('[ExternalPlayback] starting the handed-over surface song again', { songKey: getPlaybackSongKey(song), startSec });
+    try {
+        await beginExternalPlayback(song, Math.max(0, startSec));
+    } catch (error) {
+        console.warn('[ExternalPlayback] the handed-over surface song could not be started again', error);
+        return false;
+    }
+    if (!stillWanted() || session?.songKey !== getPlaybackSongKey(song) || !isExternalRoute()) return false;
+    announceExternalPlayback();
+    // Read again: the flag may have been set during the start (the await above), which a narrowed read misses.
+    if (handingOnAtAdoption()) {
+        // This window began to be replaced while the song started: it goes with this window, paused now, and
+        // the window after it starts it again from the snapshot (taken back with the reclaim if none came).
+        handOverOnAdoption = false;
+        handOverExternalPlayback();
+    }
+    return true;
 }
 
 /**
@@ -1591,6 +2024,8 @@ export function announceExternalPlayback(): void {
 /** Leaves the external route and stops its player. The route itself is the caller's to set. */
 export function stopExternalPlayback(reason: string): void {
     const current = session;
+    // Read before the flag is given up: a session that was only taken over is not Folia's to stop.
+    const takenOver = current?.takenOver === true;
     // No page of a session that is gone is loading anything for this app.
     startPendingAttempt = null;
     // What was only taken over is nobody's from here: the next song starts from nothing.
@@ -1603,12 +2038,26 @@ export function stopExternalPlayback(reason: string): void {
     if (!current) return;
     emit({ type: 'status' });
     console.info('[ExternalPlayback] left the external player', { reason, songKey: current.songKey });
+    // A player that was only taken over was never Folia's: the song sounding in it is the listener's
+    // own, and leaving this route - another song of another platform, a local one, the way of playing
+    // changed - is no reason to pause it. Only a song this app started is stopped here.
     // Stopped even when handed over: nothing of a window's teardown comes here, only a listener's
     // stop or another song in this window, and a window that was not replaced after all would
     // otherwise leave the player sounding with nobody to stop it.
-    void omni.pauseExternalPlayback(current.song).catch(error => {
-        console.warn('[ExternalPlayback] the player could not be paused as the route is left', error);
-    });
+    if (!takenOver) {
+        void omni.pauseExternalPlayback(current.song).catch(error => {
+            console.warn('[ExternalPlayback] the player could not be paused as the route is left', error);
+        });
+    } else {
+        console.info('[ExternalPlayback] the player was only taken over; what it sounds is the listener\'s and is left as it is', { songKey: current.songKey });
+    }
+    // Its own repeat is not left on behind Folia (Soloist is a Connect device other apps may play to).
+    if (appliedRepeatOne === true) {
+        void omni.setExternalPlaybackRepeatOne(current.song, false).catch((error: unknown) => {
+            console.warn('[ExternalPlayback] the player single repeat could not be turned off as the route is left', error);
+        });
+    }
+    appliedRepeatOne = null;
 }
 
 /**
@@ -1633,7 +2082,8 @@ export function yieldExternalPlayback(reason: string, takeover?: ExternalTakeOve
 export const pauseExternalPlayback = (): boolean => {
     const current = session;
     if (!current) return false;
-    startFrameProbe('pause');
+    // Paused by the listener while handed over: a window that was not replaced does not start it again.
+    current.surfaceResumes = false;
     markPaused(current.clock.read());
     void omni.pauseExternalPlayback(current.song).then(() => {
         // The player took the command: it is there.
@@ -1649,7 +2099,6 @@ export const pauseExternalPlayback = (): boolean => {
 export const resumeExternalPlayback = (): boolean => {
     const current = session;
     if (!current) return false;
-    startFrameProbe('play');
     markPlaying(current.clock.read());
     void omni.resumeExternalPlayback(current.song).then(() => {
         // The press reached the player.
@@ -1667,7 +2116,6 @@ export const seekExternalPlayback = (timeSec: number, { resume = false }: { resu
     const current = session;
     if (!current) return false;
     if (current.live || !Number.isFinite(timeSec)) return true;
-    startFrameProbe('seek');
     const target = Math.max(0, current.durationSec === null ? timeSec : Math.min(timeSec, current.durationSec));
     current.ended = false;
     const revision = ++current.positionRevision;
@@ -1763,6 +2211,21 @@ export const seekExternalPlayback = (timeSec: number, { resume = false }: { resu
     return true;
 };
 
+/**
+ * Whether the song of this session still sounds where Folia put it: its provider is registered, still
+ * declares an external player, and still answers that this song goes there. A source that changed the
+ * way it plays (or was signed out, or turned off) answers no, and the session - its poll, its commands,
+ * its hold on the media keys - is about a player nothing here steers any more.
+ */
+const stillSoundsExternally = (current: ExternalSession): boolean => {
+    try {
+        return omni.canPlayExternally(current.song) && isExternalRoute();
+    } catch (error) {
+        console.warn('[ExternalPlayback] whether the song still sounds in its player could not be asked', error);
+        return false;
+    }
+};
+
 /** Mounts the clock, the shim and the route guard once; repeated calls do nothing. */
 export const installExternalPlayback = (): void => {
     if (installed) return;
@@ -1771,6 +2234,7 @@ export const installExternalPlayback = (): void => {
     useAudioSettingsStore.subscribe((state, previous) => {
         if (state.loopMode !== previous.loopMode) {
             refreshPreparedQueue();
+            syncExternalRepeatOne();
             // How the song is to end moved: the off is asked for whatever the record says, since the
             // repeat it has to clear may be one the listener turned on in the player's own window.
             if (session) syncExternalTrackRepeat(session, { askOff: true });
@@ -1781,6 +2245,27 @@ export const installExternalPlayback = (): void => {
         if (state.isMuted !== previous.isMuted) setExternalPlaybackMuted();
         else if (state.volume !== previous.volume) setExternalPlaybackVolume();
     });
+    // The way a source plays can change under a song that is already sounding: a listener switching it
+    // to the standard way, signing out, or the source going away. That is not a failure of the player -
+    // nothing of this route is that source's any more - so the session is given up here, quietly, with
+    // its poll and its commands: left standing, every answer of the next poll came back unsupported and
+    // the listener was told the song had failed while it had not.
+    const stopSourceWatch = subscribeOnlineMusicProviderRegistry(() => {
+        const current = session;
+        if (!current || !current.announced) return;
+        if (stillSoundsExternally(current)) return;
+        console.info('[ExternalPlayback] the source no longer plays this song in its own player; the session is given up', { songKey: current.songKey });
+        quietStop = true;
+        try {
+            stopExternalPlayback('the way of playing changed');
+        } finally {
+            quietStop = false;
+        }
+        if (usePlaybackStore.getState().playbackRoute === 'external') {
+            withoutRouteGuard(() => setPlaybackRoute('web'));
+        }
+    });
+    stopInstalledWatches.push(stopSourceWatch);
     usePlaybackStore.subscribe((state, previous) => {
         if (ownWriteDepth > 0) return;
         // Any other engine taking the song (a web source, mpv, the stage) makes the player yield.
@@ -1806,6 +2291,7 @@ export const installExternalPlayback = (): void => {
             // asks for the off the same way a change of the mode does.
             if (state.isFmMode !== previous.isFmMode && session) syncExternalTrackRepeat(session, { askOff: true });
         }
+        if (state.isFmMode !== previous.isFmMode) syncExternalRepeatOne();
     });
 };
 

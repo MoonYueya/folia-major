@@ -13,7 +13,7 @@ import {
 import { resolveMonetWordColor } from '@/components/visualizer/monet/monetRailLayout';
 import { buildMonetDisplayTokens, resolveMonetLyricContext } from '@/components/visualizer/monet/VisualizerMonet';
 import { buildMonetVisibleLineEntries, measureMonetLineLayout, resolveMonetSweepEdgeSoftness, resolveMonetSweepEnd } from '@/components/visualizer/monet/monetLyricsModel';
-import { colorWithAlpha, mixColors, parseColorChannels } from '@/components/visualizer/colorMix';
+import { colorWithAlpha, mixColors, parseColorChannels } from '@/utils/colorMix';
 import { buildWordColorRanges, prepareWordColorMatchers, resolveTokenColorMap } from '@/components/visualizer/wordColoring';
 import { resolveStoredMonetBackgroundTuning } from '@/components/visualizer/backgrounds/monet/tuning';
 import { resolveStoredMonetTuning } from '@/components/visualizer/monet/tuning';
@@ -159,9 +159,13 @@ describe('Monet tuning and lyric helpers', () => {
             fontScale: 1.5,
             portraitSource: 'custom',
             showDescription: true,
+            descriptionVisibility: 'auto',
             portraitOffsetX: 0,
             portraitStyle: 'square',
             showPortraitDragHanger: true,
+            portraitHangerVisibility: 'auto',
+            mirrorLayout: false,
+            customDescription: '',
         });
 
         expect(resolveStoredMonetTuning({

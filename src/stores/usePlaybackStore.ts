@@ -86,6 +86,15 @@ type PlaybackStoreState = {
      * process. Not persisted: every start of a song decides it again.
      */
     playbackRoute: PlaybackRoute;
+    /**
+     * The queue reached its own end and stopped there: the last song ended with nothing to step to, and
+     * the transport has nothing left to play. Written where that happens (`stopAtQueueEnd`) and cleared
+     * by anything that gives the transport somewhere to go, so a press at the end of a played-out list
+     * can start the list over instead of being read off `playerState` - which a pause in the external
+     * route (PAUSED) and a listener stopping at the tail both leave as neither one thing nor the other.
+     */
+    queuePlayedOut: boolean;
+
     // ---- one round of shuffle ----
     //
     // The order lives here and nowhere else, so every consumer of 「下一首是谁」 reads the same copy: automix
@@ -132,6 +141,7 @@ type PlaybackStoreState = {
     setLyricTimelineOffsetMs: SetState<number>;
     setTransitionDisplay: SetState<TransitionDisplay | null>;
     setPlaybackRoute: SetState<PlaybackRoute>;
+    setQueuePlayedOut: SetState<boolean>;
     /** Lets go of the frozen picture, saying how the blend ended - one update, so a subscriber sees both. */
     releaseTransitionDisplay: (end: AutomixTransitionEnd) => void;
     /** Puts a whole new queue in and sets Personal FM in the same update, so a subscriber sees both at once. */
@@ -169,6 +179,7 @@ export const usePlaybackStore = create<PlaybackStoreState>((set, get) => ({
     transitionDisplay: null,
     transitionEnd: null,
     playbackRoute: 'web',
+    queuePlayedOut: false,
     shuffleOrder: null,
     shuffleSignature: null,
     shuffleHistory: [],
@@ -195,6 +206,7 @@ export const usePlaybackStore = create<PlaybackStoreState>((set, get) => ({
     setLyricTimelineOffsetMs: (next) => set({ lyricTimelineOffsetMs: resolve(next, get().lyricTimelineOffsetMs) }),
     setTransitionDisplay: (next) => set({ transitionDisplay: resolve(next, get().transitionDisplay) }),
     setPlaybackRoute: (next) => set({ playbackRoute: resolve(next, get().playbackRoute) }),
+    setQueuePlayedOut: (next) => set({ queuePlayedOut: resolve(next, get().queuePlayedOut) }),
     releaseTransitionDisplay: (end) => set({ transitionDisplay: null, transitionEnd: end }),
     replacePlayQueue: (queue, isFmMode) => set({ playQueue: queue, isFmMode }),
     setShuffleRound: (round) => set(round === null
@@ -228,6 +240,7 @@ export const setReplayGainEstimated: SetState<boolean> = (next) => usePlaybackSt
 export const setLyricTimelineOffsetMs: SetState<number> = (next) => usePlaybackStore.getState().setLyricTimelineOffsetMs(next);
 export const setTransitionDisplay: SetState<TransitionDisplay | null> = (next) => usePlaybackStore.getState().setTransitionDisplay(next);
 export const setPlaybackRoute: SetState<PlaybackRoute> = (next) => usePlaybackStore.getState().setPlaybackRoute(next);
+export const setQueuePlayedOut: SetState<boolean> = (next) => usePlaybackStore.getState().setQueuePlayedOut(next);
 export const replacePlayQueue = (queue: SongResult[], isFmMode: boolean) => usePlaybackStore.getState().replacePlayQueue(queue, isFmMode);
 export const setShuffleRound = (round: ShuffleRoundState | null) => usePlaybackStore.getState().setShuffleRound(round);
 

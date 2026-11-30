@@ -1,6 +1,8 @@
 /// <reference types="vite/client" />
 
-import type { ModClearCacheResult, ModExportProgress, ModFfmpegStatus, ModLogEntry, ModMainCallStats, ModRpcMessage, ModRuntimeInfo, ModRuntimeSnapshot, ModSecretChange, ModStorageUsageResult } from './mods/types';
+import type { ModClearCacheResult, ModClearSourceDataResult, ModExportProgress, ModFfmpegStatus, ModLogEntry, ModMainCallStats, ModMarketCatalogResult, ModMarketProgress, ModRpcMessage, ModRuntimeInfo, ModRuntimeSnapshot, ModSecretChange, ModSourceDataResult, ModSourceState, ModSourceStatesPayload, ModSourceUsageResult, ModStorageUsageResult } from './mods/types';
+import type { AlphaVideoExportProgress, AlphaVideoFormatId, AlphaVideoExportRequest, AlphaVideoExportResult, VideoExportFfmpegChooseResult, VideoExportFfmpegStatus } from './types/videoExport';
+import type { PerfCheckProcessMemory, PerfCheckSettings } from './components/perfCheck/perfCheckTypes';
 
 declare global {
   const __COMMIT_HASH__: string;
@@ -75,8 +77,6 @@ declare global {
     mimeType?: string | null;
   }
 
-  type ElectronKugouOperation = import('./services/onlineMusic/kugou/kugouTransport').KugouOperation;
-
   interface ElectronAudioCacheStats {
     size: number;
     count: number;
@@ -88,15 +88,6 @@ declare global {
     statusText: string;
     headers: Record<string, string>;
     bodyText: string;
-  }
-
-  interface ElectronNeteaseApiStatus {
-    status: 'starting' | 'running' | 'error';
-    port: number | null;
-    error: string | null;
-    // 没起来是因为断网：页面说连不上，下一次要用它时它再启动一次。
-    offline?: boolean;
-    updatedAt: number;
   }
 
   // 内嵌后端的诊断快照（electron/loginBackendIpc.cjs 的 get-login-diagnostics）。报告会原样贴进 issue；
@@ -114,11 +105,11 @@ declare global {
     locale: string | null;
     timeZone: string | null;
     uptimeSec: number;
-    /** safeStorage 的状态；Linux 上 backend 为 basic_text 时 QQ 的凭据仓库会拒绝保存登录态。 */
+    /** safeStorage 的状态；Linux 上 backend 为 basic_text 时要加密保存登录的凭据仓库会拒绝保存登录态。 */
     credentialStore: { encryptionAvailable?: boolean; backend?: string | null; error?: string } | null;
   }
 
-  /** 拉起后端的一步（electron/backendLifecycle.cjs 的 createStartupRecorder）。 */
+  /** 拉起后端的一步（音源模组 main/backendLifecycle.cjs 的 createStartupRecorder）。 */
   interface ElectronBackendStartupStep {
     id: string;
     startedAt: number;
@@ -161,95 +152,16 @@ declare global {
     settled?: string;
   }
 
-  interface ElectronNeteaseLoginRequestRecord {
-    at: number;
-    uri: string;
-    crypto: string;
-    ipHeader: 'none' | 'random-cn' | 'client' | 'real-ip';
-    deviceIdTail: string;
-    hasMusicU: boolean;
-    hasMusicA: boolean;
-    durationMs: number | null;
-    outcome: {
-      settled: 'pending' | 'resolved' | 'rejected';
-      status: number | null;
-      code: number | string | null;
-      message: string;
-    };
-    connections: ElectronNetworkConnection[];
-  }
-
-  interface ElectronNeteaseLoginDiagnostics {
-    providerId: 'netease';
+  /**
+   * get-login-diagnostics 的回答：宿主补的应用环境与连接记录，加上登记的后端自己的 getDiagnostics()。后端都在音源模组里，
+   * 各家快照的其余字段由模组自己解读（例如 sources/netease/core/neteaseLoginDiagnostics.ts）。
+   */
+  interface ElectronLoginDiagnostics {
+    providerId: string;
     capturedAt: number;
     app: ElectronAppEnvironment;
-    backend: ElectronNeteaseApiStatus;
-    startup: ElectronBackendStartupRun[];
-    /** 上游包没加载起来（startup 里 load 步骤失败）时为 null，identity 同理。 */
-    login: {
-      capturedAt: number;
-      startup: { anonymousTokenAtLoad?: 'present' | 'empty' };
-      network: {
-        interfaces: Array<{ name: string; addresses: Array<{ address: string; family: 4 | 6; scopeId?: number }> }>;
-        error?: string;
-      };
-      requests: ElectronNeteaseLoginRequestRecord[];
-    } | null;
-    /**
-     * 扫码身份轮换（electron/netease/neteaseLoginIdentity.cjs）：进程启动时刻、当前 deviceId、扫码请求被重置的次数、
-     * 实际轮换的次数（被重置后到下一次要码才换）、最近一次是否换到了新的匿名 token、是否还有待轮换。
-     */
-    identity: {
-      processStartedAt: number;
-      deviceId: string | null;
-      connectionResets: number;
-      rotations: number;
-      lastRotatedAt: number | null;
-      lastTokenRenewed: boolean | null;
-      pendingRotation: boolean;
-    } | null;
-    /** 最近的上游连接（不属于任何一次登录请求的那些，例如启动时取 xeapi 公钥）。 */
-    connections: ElectronNetworkConnection[];
-  }
-
-  interface ElectronQqLoginDiagnostics {
-    providerId: 'qq';
-    capturedAt: number;
-    app: ElectronAppEnvironment;
-    backend: ElectronQqApiStatus;
-    version: string | null;
-    startup: ElectronBackendStartupRun[];
-    hooks: { installed: string[]; error: string | null };
-    /** 包内扫码服务的失败（electron/qq/qqBackend.cjs 的钩子），带原始错误。 */
-    failures: Array<{
-      at: number;
-      kind: 'session' | 'bootstrap';
-      stage: string | null;
-      channel: string | null;
-      sessionState: string | null;
-      error: Record<string, unknown>;
-    }>;
-    /** 包的 qq-auth.* 日志事件。 */
-    authEvents: Array<{ at: number; level: string; event: string; details: unknown }>;
-    connections: ElectronNetworkConnection[];
-  }
-
-  type ElectronLoginDiagnostics = ElectronNeteaseLoginDiagnostics | ElectronQqLoginDiagnostics;
-
-  // `unavailable` means the packaged build shipped without the bundled qq-music-api.
-  interface ElectronQqApiStatus {
-    status: 'starting' | 'running' | 'error' | 'unavailable';
-    port: number | null;
-    error: string | null;
-    /** 这次启动没能读出加密的登录仓库：后端里没有任何会话，后端不认一个 session 不说明登录没了。 */
-    sessionStoreUnreadable?: boolean;
-    updatedAt: number;
-  }
-
-  interface ElectronKugouApiStatus {
-    available: boolean;
-    authenticated: boolean;
-    error: string | null;
+    connections?: ElectronNetworkConnection[];
+    [field: string]: unknown;
   }
 
   interface ElectronTaskbarControlState {
@@ -257,9 +169,24 @@ declare global {
     canGoPrevious: boolean;
     canGoNext: boolean;
     isPlaying: boolean;
+    title?: string | null;
+    artist?: string | null;
+    loopMode?: StageLoopMode;
+    canCycleLoop?: boolean;
   }
 
   type ElectronTaskbarControlAction = 'previous' | 'play-pause' | 'next';
+
+  /**
+   * One press of a system media key Folia holds: the transport action it runs, and the number the main
+   * process gives every press. One physical key reaches Folia on two paths (the held shortcut and the
+   * app's own media session) and carries the same number on both, so the two are one press; two presses
+   * of the listener's own are numbered apart, however quickly they follow each other.
+   */
+  interface ElectronExternalMediaKeyPress {
+    action: ElectronTaskbarControlAction;
+    pressId: number;
+  }
 
   type ElectronRemoteControlCommand =
     | { type: 'play-pause' }
@@ -278,10 +205,11 @@ declare global {
     | { type: 'cycle-player-chrome-visibility-mode' }
     | { type: 'set-player-chrome-visibility-mode'; mode: import('./types/remoteControl').PlayerChromeVisibilityMode }
     | { type: 'open-export' }
-    | { type: 'start-export'; preset: ElectronVideoExportPreset; startMode: ElectronVideoExportStartMode }
+    | { type: 'start-export'; preset: ElectronVideoExportPreset; startMode: ElectronVideoExportStartMode; alphaFormat?: AlphaVideoFormatId }
     | { type: 'stop-export' }
     | { type: 'cancel-export' }
     | { type: 'toggle-like' }
+    | { type: 'open-remote-settings' }
     | import('./types/remoteControl').RemoteQueueCommand
     | import('./types/remoteControl').RemoteActionActivation;
 
@@ -442,6 +370,10 @@ declare global {
       percent: number;
       transferred?: number;
       total?: number;
+      /** Which download this is: only the blocks that changed, or the whole installer. Null when unknown. */
+      mode?: 'differential' | 'full' | null;
+      /** The whole installer is being downloaded because the differential download failed. */
+      fallback?: boolean;
     } | null;
   }
 
@@ -831,6 +763,20 @@ declare global {
         weights: Uint8Array<ArrayBuffer>;
         manifest: import('./services/analysis/htdemucsWgsl/runtime').HtdemucsWgslManifest;
       } | null>;
+      /** Opens the performance check's window (components/perfCheck/); main window only. */
+      openPerfCheck?: () => Promise<boolean>;
+      /** Every process's memory, MB, summed and by Chromium process type: the check's memory reading. */
+      getPerfCheckMetrics?: () => Promise<PerfCheckProcessMemory>;
+      /** From the check window: a line for the runtime log, written by the main process. */
+      logPerfCheck?: (text: string) => Promise<boolean>;
+      /** From the check window: the measuring is over (done, failed or cancelled): the main window lets go of its hold. */
+      finishPerfCheck?: () => Promise<boolean>;
+      /** From the check window: the settings the user chose, applied in the main window. */
+      applyPerfCheckChoice?: (choice: PerfCheckSettings) => Promise<boolean>;
+      /** In the main window: whether the check window is open, to hold the main window's picture and GPU analysis meanwhile. */
+      onPerfCheckState?: (callback: (state: { running: boolean }) => void) => () => void;
+      /** In the main window: settings chosen in the check window, to apply; returns the unsubscribe. */
+      onPerfCheckApply?: (callback: (choice: PerfCheckSettings) => void) => () => void;
       /**
        * Automix switched on or off. While on, the analysis worker keeps htdemucs loaded across tracks;
        * off releases it in that process. One-way.
@@ -891,6 +837,8 @@ declare global {
       openLegacyModelsFolder?: () => Promise<boolean>;
       platform: string;
       isLinuxX11: boolean;
+      /** Whether the OS can draw native blur behind the window: false on Linux and on Windows before 11 22H2. */
+      nativeBlurSupported?: boolean;
       getSettings: () => Promise<any>;
       saveSettings: (key: string, value: any) => Promise<any>;
       onWallpaperModeChanged?: (callback: (settings: Record<string, unknown>) => void) => () => void;
@@ -949,6 +897,8 @@ declare global {
       hasAudioCache: (cacheKey: string) => Promise<boolean>;
       /** `limitBytes` is the cache ceiling to prune down to afterwards; 0 means no ceiling. */
       saveAudioCache: (cacheKey: string, data: ArrayBuffer, mimeType?: string, limitBytes?: number) => Promise<boolean>;
+      /** The listener's media cache limit (bytes, 0 for none), which a source mod's api.cache.requestPrune() trims to. */
+      setMediaCacheLimit?: (limitBytes: number) => Promise<boolean>;
       /** Deletes the file under `cacheKey` only while it is `size` bytes; resolves to whether it did. */
       removeAudioCache: (cacheKey: string, size: number) => Promise<boolean>;
       getAudioCacheUsage: () => Promise<number>;
@@ -979,47 +929,10 @@ declare global {
           body?: string;
         },
       ) => Promise<ElectronLyricProxyResponse>;
-      getNeteasePort: () => Promise<number>;
-      getNeteaseApiStatus: () => Promise<ElectronNeteaseApiStatus>;
-      /** 内嵌后端（网易、QQ）的诊断快照；没有内嵌后端的 provider 回 null。 */
+      /** 内嵌后端（音源模组 api.diagnostics 登记的）的诊断快照；没有内嵌后端的 provider 回 null。 */
       getLoginDiagnostics?: (providerId: string) => Promise<ElectronLoginDiagnostics | null>;
       /** 扫码登录失败后的主动自检（electron/loginSelfCheck.cjs）。 */
       runLoginSelfCheck?: (providerId: string) => Promise<import('./types/onlineMusic').LoginSelfCheckResult | null>;
-      // 'needed'：一个请求要用它，它却因为断网没起来；主进程只在离上一次断网失败够久时才再启动。
-      restartNeteaseApi: (reason?: 'needed') => Promise<ElectronNeteaseApiStatus>;
-      onNeteaseApiStatusChanged: (callback: (status: ElectronNeteaseApiStatus) => void) => () => void;
-      getKugouApiStatus: () => Promise<ElectronKugouApiStatus>;
-      fnmusicRequest: (
-        operation: 'login' | 'logout' | 'request' | 'stream' | 'coverUrl' | 'getStatus',
-        params?: import('./services/onlineMusic/fnmusic/fnmusicTransport').FnMusicBridgeParams,
-      ) => Promise<import('./services/onlineMusic/fnmusic/fnmusicTransport').FnMusicBridgeResult>;
-      qishuiRequest: (
-        operation: import('./services/onlineMusic/qishui/qishuiTransport').QishuiOperation,
-        params?: import('./services/onlineMusic/qishui/qishuiTransport').QishuiParams,
-      ) => Promise<import('./services/onlineMusic/qishui/qishuiTransport').QishuiBridgeResult>;
-      bodianRequest: (
-        operation: import('./services/onlineMusic/bodian/bodianTransport').BodianOperation,
-        params?: import('./services/onlineMusic/bodian/bodianTransport').BodianParams,
-      ) => Promise<import('./services/onlineMusic/bodian/bodianTransport').BodianBridgeResult>;
-      ytmRequest: (
-        operation: import('./services/onlineMusic/ytm/ytmTransport').YtmOperation,
-        params?: import('./services/onlineMusic/ytm/ytmTransport').YtmParams,
-      ) => Promise<import('./services/onlineMusic/ytm/ytmTransport').YtmBridgeResult>;
-      appleMusicRequest: (
-        operation: import('./services/onlineMusic/appleMusic/appleMusicTransport').AppleMusicOperation,
-        params?: import('./services/onlineMusic/appleMusic/appleMusicTransport').AppleMusicParams,
-      ) => Promise<import('./services/onlineMusic/appleMusic/appleMusicTransport').AppleMusicBridgeResult>;
-      spotifyRequest: (
-        operation: import('./services/onlineMusic/spotify/spotifyTransport').SpotifyOperation,
-        params?: import('./services/onlineMusic/spotify/spotifyTransport').SpotifyParams,
-      ) => Promise<import('./services/onlineMusic/spotify/spotifyTransport').SpotifyBridgeResult>;
-      kugouRequest: (
-        operation: ElectronKugouOperation,
-        params?: Record<string, string | number | boolean | undefined>,
-      ) => Promise<unknown>;
-      getQqPort: () => Promise<number | null>;
-      getQqApiStatus: () => Promise<ElectronQqApiStatus>;
-      onQqApiStatusChanged: (callback: (status: ElectronQqApiStatus) => void) => () => void;
       minimizeWindow: () => Promise<boolean>;
       toggleMaximizeWindow: () => Promise<boolean>;
       toggleFullscreenWindow: () => Promise<boolean>;
@@ -1048,6 +961,10 @@ declare global {
       setKeyCaptureActive?: (active: boolean) => void;
       getMainWindowClickThroughEnabled: () => Promise<boolean>;
       setMainWindowClickThroughEnabled: (enabled: boolean) => Promise<boolean>;
+      /** 界面缩放：只缩放调用它的这个窗口（0.25–5，超出的不理）。 */
+      setPageZoomFactor: (factor: number) => void;
+      /** 这个窗口现在的缩放倍数（也算上默认菜单的 Ctrl+=/-/0 改过的）。 */
+      getPageZoomFactor: () => number;
       setMainWindowClickThroughUnlockHover: (active: boolean, viewportWidth?: number, coordinates?: { screenX: number; clientX: number }, side?: 'left' | 'right') => Promise<boolean>;
       getMainWindowAlwaysOnTop: () => Promise<boolean>;
       setMainWindowAlwaysOnTop: (enabled: boolean) => Promise<boolean>;
@@ -1078,7 +995,8 @@ declare global {
       /** Holds the system media keys (true) or gives them back (false), for the time an external player sounds the song. */
       setExternalMediaKeys: (enabled: boolean) => Promise<{ enabled: boolean; held: string[] }>;
     externalPlayerRestartConsent: (grant?: boolean) => Promise<boolean>;
-      onExternalMediaKey: (callback: (action: ElectronTaskbarControlAction) => void) => () => void;
+      /** One press of a key Folia holds: its transport action, and the number the main process gave that press. */
+      onExternalMediaKey: (callback: (press: ElectronExternalMediaKeyPress) => void) => () => void;
       updateTaskbarControls: (state: ElectronTaskbarControlState) => Promise<boolean>;
       onTaskbarControl: (callback: (action: ElectronTaskbarControlAction) => void) => () => void;
       openRemoteControl: () => Promise<boolean>;
@@ -1113,6 +1031,12 @@ declare global {
       appendVideoExportChunk: (sessionId: string, data: ArrayBuffer) => Promise<number>;
       finishVideoExportFile: (sessionId: string) => Promise<{ filePath: string; bytesWritten: number; finalized: boolean }>;
       abortVideoExportFile: (sessionId: string) => Promise<boolean>;
+      getVideoExportFfmpegStatus?: (refresh?: boolean) => Promise<VideoExportFfmpegStatus>;
+      chooseVideoExportFfmpeg?: () => Promise<VideoExportFfmpegChooseResult>;
+      clearVideoExportFfmpeg?: () => Promise<VideoExportFfmpegStatus>;
+      startAlphaVideoExport?: (request: AlphaVideoExportRequest) => Promise<AlphaVideoExportResult>;
+      cancelAlphaVideoExport?: () => Promise<{ ok: boolean }>;
+      onAlphaVideoExportProgress?: (callback: (progress: AlphaVideoExportProgress) => void) => () => void;
       getStageStatus: () => Promise<StageStatus>;
       setStageEnabled: (enabled: boolean) => Promise<StageStatus>;
       regenerateStageToken: () => Promise<StageStatus>;
@@ -1130,7 +1054,7 @@ declare global {
       onStagePlayerQueueRequest: (callback: (request: StagePlayerQueueRequest) => void) => () => void;
       onStagePlayerSearchRequest: (callback: (request: StagePlayerSearchRequest) => void) => () => void;
       mods?: {
-        listMods: () => Promise<{ mods: ModRuntimeInfo[]; ffmpeg: ModFfmpegStatus; directories: string[]; startSkipped?: boolean }>;
+        listMods: () => Promise<{ mods: ModRuntimeInfo[]; ffmpeg: ModFfmpegStatus; directories: string[]; startSkipped?: boolean; builtinDirectory?: string | null; sourceStates?: Record<string, ModSourceState> }>;
         setModEnabled: (modId: string, enabled: boolean) => Promise<{ ok: boolean; error?: string; mods: ModRuntimeInfo[] }>;
         reloadMods: () => Promise<{ mods: ModRuntimeInfo[] }>;
         cancelExport: () => Promise<{ ok: boolean }>;
@@ -1145,11 +1069,34 @@ declare global {
         getFfmpegStatus: () => Promise<{ ffmpeg: ModFfmpegStatus }>;
         openModsDirectory: () => Promise<{ ok: boolean; directory?: string; error?: string }>;
         installModFromZip: (zipPath: string) => Promise<{ ok: boolean; id?: string; error?: string }>;
+        installModFromPickedZip?: () => Promise<{ ok: boolean; id?: string; error?: string }>;
+        setCommunityMods?: (enabled: boolean) => Promise<{ ok: boolean; error?: string; enabled?: boolean }>;
         getModStorageUsage: (modId: string) => Promise<ModStorageUsageResult>;
         clearModCache: (modId: string) => Promise<ModClearCacheResult>;
         getModCallStats: () => Promise<{ stats: Record<string, ModMainCallStats> }>;
         reportModsStartSettled: () => Promise<{ ok: boolean }>;
         reportModsStartAlive: () => Promise<{ ok: boolean }>;
+        // Folium 2.0: the sources' states, "clear data", the override confirmation, who holds a taken-over id.
+        getSourceStates?: () => Promise<{ ok: boolean; error?: string; hasSourceMods?: boolean; sourcesOnboarding?: boolean } & Partial<ModSourceStatesPayload>>;
+        setSourceState?: (sourceId: string, state: ModSourceState) => Promise<{ ok: boolean; error?: string } & Partial<ModSourceStatesPayload>>;
+        answerSourcesOnboarding?: (choices: Record<string, ModSourceState>) => Promise<{ ok: boolean; error?: string } & Partial<ModSourceStatesPayload>>;
+        describeSourceData?: (sourceId: string) => Promise<ModSourceDataResult>;
+        getSourceStorageUsage?: (sourceId: string) => Promise<ModSourceUsageResult>;
+        clearSourceData?: (sourceId: string) => Promise<ModClearSourceDataResult>;
+        confirmModOverride?: (modId: string) => Promise<{ ok: boolean; error?: string; mods?: ModRuntimeInfo[] }>;
+        assignSourceClaim?: (shortId: string, modId: string) => Promise<{ ok: boolean; error?: string; mods?: ModRuntimeInfo[] }>;
+        reportSourcesRegistered?: (modId: string, registered: string[], clientUrl: string) => Promise<{ ok: boolean; error?: string; revoked?: boolean }>;
+        onSourceStatesChanged?: (callback: (payload: ModSourceStatesPayload) => void) => () => void;
+        onCommunityModsChanged?: (callback: (payload: { enabled: boolean }) => void) => () => void;
+        onSourcesStopping?: (callback: (payload: { sourceIds: string[] }) => void) => () => void;
+        // Folium 2.1: uninstall, loading past an expired `folia` range, the mod market.
+        uninstallMod?: (modId: string) => Promise<{ ok: boolean; error?: string; mods?: ModRuntimeInfo[] }>;
+        allowExpiredModRange?: (modIds: string[]) => Promise<{ ok: boolean; error?: string; mods?: ModRuntimeInfo[] }>;
+        revokeExpiredModRange?: (modId: string) => Promise<{ ok: boolean; error?: string; mods?: ModRuntimeInfo[] }>;
+        getMarketCatalog?: (options?: { force?: boolean }) => Promise<ModMarketCatalogResult>;
+        getMarketReadme?: (url: string) => Promise<{ ok: boolean; text?: string; error?: string }>;
+        installFromMarket?: (modId: string) => Promise<{ ok: boolean; id?: string; error?: string; mods?: ModRuntimeInfo[] }>;
+        onMarketProgress?: (callback: (progress: ModMarketProgress) => void) => () => void;
         onModsStateChanged: (callback: (mods: ModRuntimeInfo[]) => void) => () => void;
         onExportProgress: (callback: (progress: ModExportProgress) => void) => () => void;
         onModLog: (callback: (entry: ModLogEntry) => void) => () => void;
