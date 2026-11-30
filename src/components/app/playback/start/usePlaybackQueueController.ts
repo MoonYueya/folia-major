@@ -1734,6 +1734,7 @@ export function usePlaybackQueueController({
                     isAutomixAdvance: options?.isAutomixAdvance,
                     autoAdvance: options?.autoAdvance,
                     quietLoadedToast: options?.quietLoadedToast,
+                    manualQueueStep,
                 });
             } else if (options?.allowStopOnMissing) {
                 stopAtQueueEnd();
@@ -1777,7 +1778,7 @@ export function usePlaybackQueueController({
         const indexLoopMode = queueLoopMode(loopMode, isFmMode);
         // 随机模式：上一首从本轮历史里弹 —— 这一轮刚放过的那一首。不临时抽随机（那会跳到没听过的地方），
         // 也不按排列位置回退（排列末位是这一轮还没放过的歌），队列在这中间被编辑过也一样回得到它。
-        // 本轮还没有更早的歌时什么都不做，和别的模式停在队首时一样。
+        // 本轮还没有更早的歌时，和别的模式停在队首时一样：屏幕上这一首从头重播。
         if (indexLoopMode === 'shuffle') {
             const current = readShuffleRound();
             const step = stepBackShuffleRound(current, playQueue, heldSong ?? currentSong, Math.random);
@@ -1787,6 +1788,14 @@ export function usePlaybackQueueController({
             if (previousIndex >= 0) {
                 void playSong(playQueue[previousIndex], playQueue, false, {
                     shouldNavigateToPlayer: shouldNavigateToPlayerOnTrackChange,
+                    manualQueueStep: true,
+                });
+            } else {
+                // 这一轮还没有更早的歌：和别的模式停在队首时一样，屏幕上这一首从头重播。
+                void playSong(heldSong ?? currentSong, playQueue, false, {
+                    shouldNavigateToPlayer: shouldNavigateToPlayerOnTrackChange,
+                    startAtSec: 0,
+                    manualQueueStep: true,
                 });
             }
             return;
