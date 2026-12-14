@@ -29,6 +29,14 @@ Lyrics Reimagined // 辞曲新境
 
 </div>
 
+> [!NOTE]
+> **This is a fork** ([MoonYueya/folia-major](https://github.com/MoonYueya/folia-major)) with a few changes on top of upstream 0.8.2. Installers are published on the [fork releases](https://github.com/MoonYueya/folia-major/releases) only: Windows, unsigned, download by hand.
+>
+> - **Spotify official client playback**: a third playback mode that works with a free account, where Folia drives the Spotify desktop app on this machine; Windows only, upstream PR [#1109](https://github.com/chthollyphile/folia-major/pull/1109) is not merged.
+> - **Media key takeover, external playback progress and lyric fixes, optional real spectrum**: Settings → Connections, Windows only.
+> - **Previous track in shuffle**: walks back through the tracks already played in this round, and on the round first track it replays the current one.
+> - **Wheel over the collage wall seams**: the wall keeps panning with the pointer over the spine page, the info bar, and the descriptive text; upstream PR [#1223](https://github.com/chthollyphile/folia-major/pull/1223) is not merged.
+
 ## About
 
 Folia is an online music player built around full-screen, immersive lyrics. It supports NetEase Cloud Music, Kugou, QQ Music, Navidrome, and local music libraries; the desktop app also supports Bodian Music, YouTube Music, Spotify, and Qishui Music. Smart lyric matching, AI-generated color themes, and a range of full-screen lyric animations make listening feel different.

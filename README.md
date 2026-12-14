@@ -31,6 +31,14 @@ Lyrics Reimagined // 辞曲新境
 
 </div>
 
+> [!NOTE]
+> **这是一个 Fork**（[MoonYueya/folia-major](https://github.com/MoonYueya/folia-major)），在上游 0.8.2 之上加了几处改动。安装包只发 [Fork Releases](https://github.com/MoonYueya/folia-major/releases)，只有 Windows、未签名，请手动下载。
+>
+> - **Spotify 官方客户端播放**：免费账号也能用的第三种播放方式，Folia 控制本机的 Spotify 桌面版出声；仅 Windows，上游 PR [#1109](https://github.com/chthollyphile/folia-major/pull/1109) 未合入。
+> - **媒体键接管、外部播放的进度与歌词修复、可选真实频谱**：设置 → 连接与集成，仅 Windows。
+> - **随机模式下的上一首**：这一轮已放过的歌里回退，队首按上一首时重播当前这首。
+> - **拼贴墙缝隙上的滚轮**：指针停在书脊页、信息条与说明文字上时仍能平移墙面，上游 PR [#1223](https://github.com/chthollyphile/folia-major/pull/1223) 未合入。
+
 ## 项目简介
 
 Folia是一个以全屏沉浸式歌词播放为核心的在线音乐播放器，支持网易云、酷狗、QQ 音乐、Navidrome 和本地音乐库，桌面端还支持波点音乐、YouTube Music、Spotify 和汽水音乐，通过智能歌词匹配，AI生成配色主题，以及多种全屏歌词动画为用户提供独特的听歌体验。
